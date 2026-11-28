@@ -68,6 +68,23 @@ R2 object written, `wrangler tail` showed the queue batch consumed `ok`; object 
 afterwards. No `FORWARD_URL` is set yet, so the consumer acks; the payment cell's ingest
 endpoint becomes the target when it is ready.
 
+## Stripe relay (R2 → Kafka)
+
+`relay/stripe_relay.py` (workflow `stripe-relay.yml`, jobs-queue job `stripe-relay` at :50 UTC) turns the
+LIVE events in `bronze/stripe/` into ADR-0008 envelopes on `commerce.events.v1`, shaped like the payment
+cell's own events so the existing consumers need no change:
+
+- `payment_intent.succeeded` → `payment.intent.succeeded` (`intent_id` = the `pi_…` id, `provider` = `stripe`)
+- `charge.refunded` → `payment.refund.succeeded` for this event's refunded delta (`previous_attributes.amount_refunded`)
+- `workspace_id` is `stripe-direct` for every Payment Link sale (no platform workspace); test-mode events are skipped.
+
+Consumers: platform-event-notifier (💰 Telegram, :58) and the lake sink (:05) → sales marts (:20) → revenue page.
+A marker `control/stripe-relay/sent/<envelope-id>` is written after the broker acks, so reruns send nothing twice.
+
+Credentials (2026-11-29): Kafka user `stripe-relay` (write `commerce.events.v1` only; Infisical `/aiven`
+`KAFKA_STRIPE_RELAY_*`) and an R2 token `stripe-relay-r2-hooks` scoped to this bucket (Infisical `/stripe-relay`),
+set as `STRIPE_RELAY_*` repo secrets. Tests: `cd relay && uv run pytest`.
+
 ## Owner deploy steps
 
 These steps need the owner's Cloudflare and Stripe access. Run them yourself;

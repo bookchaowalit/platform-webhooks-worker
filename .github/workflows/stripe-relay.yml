@@ -1,0 +1,67 @@
+# Live Stripe events (R2 Bronze, written by the Worker) → Kafka commerce.events.v1 (ADR-0008), so the
+# event notifier sends 💰 to Telegram and the lake sink feeds the sales marts / revenue page.
+# relay/stripe_relay.py. Runs at :50, before the notifier (:58) and the lake sink (:05).
+#
+# Public repository: GitHub-hosted runner and a public log, so the script prints counts and an error
+# class only. The Kafka user stripe-relay may only write commerce.events.v1.
+name: Stripe relay (R2 → Kafka)
+
+on:
+  # Scheduled by the jobs queue (platform-jobs-worker job `stripe-relay`, cron "50 * * * *" UTC).
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "who started the run"
+        type: choice
+        options: [manual, jobs-queue]
+        default: manual
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stripe-relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install from uv.lock
+        run: |
+          python -m pip install --disable-pip-version-check uv==0.13.1
+          uv sync --frozen
+
+      - name: Test
+        run: uv run --frozen pytest -q
+
+      - name: Relay
+        env:
+          STRIPE_RELAY_S3_ENDPOINT: ${{ secrets.STRIPE_RELAY_S3_ENDPOINT }}
+          STRIPE_RELAY_S3_ACCESS_KEY_ID: ${{ secrets.STRIPE_RELAY_S3_ACCESS_KEY_ID }}
+          STRIPE_RELAY_S3_SECRET_ACCESS_KEY: ${{ secrets.STRIPE_RELAY_S3_SECRET_ACCESS_KEY }}
+          STRIPE_RELAY_KAFKA_BOOTSTRAP: ${{ secrets.STRIPE_RELAY_KAFKA_BOOTSTRAP }}
+          STRIPE_RELAY_KAFKA_CA_PEM: ${{ secrets.STRIPE_RELAY_KAFKA_CA_PEM }}
+          STRIPE_RELAY_KAFKA_USERNAME: ${{ secrets.STRIPE_RELAY_KAFKA_USERNAME }}
+          STRIPE_RELAY_KAFKA_PASSWORD: ${{ secrets.STRIPE_RELAY_KAFKA_PASSWORD }}
+        run: |
+          set +e
+          .venv/bin/python stripe_relay.py > "$RUNNER_TEMP/relay.json" 2> "$RUNNER_TEMP/relay.err"
+          code=$?
+          set -e
+          # Counts and an error class only; stderr stays out of the public log.
+          jq . "$RUNNER_TEMP/relay.json" | tee -a "$GITHUB_STEP_SUMMARY" || echo "relay: no result (exit $code)"
+          exit $code

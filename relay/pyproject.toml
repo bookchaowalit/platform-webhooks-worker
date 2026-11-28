@@ -1,0 +1,15 @@
+[project]
+name = "stripe-relay"
+version = "0.1.0"
+description = "Live Stripe events in R2 -> Kafka commerce.events.v1 (ADR-0008)"
+requires-python = ">=3.13"
+dependencies = ["boto3>=1.40,<2", "confluent-kafka>=2.16,<3"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
