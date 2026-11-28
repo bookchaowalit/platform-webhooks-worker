@@ -54,6 +54,10 @@ as `STRIPE_WEBHOOK_SECRET` and set as the Worker secret. Smoke: a self-signed sy
 answered `200` and was written to `bronze/stripe/2026/10/24/` (object then deleted so it never
 counts as revenue); a bad signature answered `400`.
 
+Redeployed 2026-11-28 at `e081ee9` (owner go-ahead; version `4d7b886d-ad47-410f-b7cc-b9f76b5cf362`, previous
+`03d4e656-a637-43b2-9e78-1fb60e60af10` from 2026-11-03): ships the Sentry scrub fixes, the 10 s forward timeout and
+`workers_dev = false`. Smoke: `/healthz` 200 `dlq_backlog 0`, `GET /stripe` 405, a bad signature 400.
+
 Rollback: `npx wrangler secret delete STRIPE_WEBHOOK_SECRET` (route back to `503`), disable or
 delete the endpoint in Stripe (`POST /v1/webhook_endpoints/<id>` `disabled=true`), or
 `npx wrangler rollback` to the previous version.
