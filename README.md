@@ -75,11 +75,15 @@ LIVE events in `bronze/stripe/` into ADR-0008 envelopes on `commerce.events.v1`,
 cell's own events so the existing consumers need no change:
 
 - `payment_intent.succeeded` → `payment.intent.succeeded` (`intent_id` = the `pi_…` id, `provider` = `stripe`)
-- `charge.refunded` → `payment.refund.succeeded` for this event's refunded delta (`previous_attributes.amount_refunded`)
+- `refund.created` / `refund.updated` with status `succeeded` → `payment.refund.succeeded`, one per `re_…` id
+  (`charge.refunded` is ignored: PromptPay refunds start pending and may fail)
 - `workspace_id` is `stripe-direct` for every Payment Link sale (no platform workspace); test-mode events are skipped.
 
 Consumers: platform-event-notifier (💰 Telegram, :58) and the lake sink (:05) → sales marts (:20) → revenue page.
-A marker `control/stripe-relay/sent/<envelope-id>` is written after the broker acks, so reruns send nothing twice.
+A marker `control/stripe-relay/sent/<envelope-id>` is written after the broker acks and `control/stripe-relay/seen/<file>`
+after a whole file is handled, so reruns neither resend nor re-read. Known gaps: a marker write that fails right after
+an ack resends once (marts dedupe on the id; Telegram may ping twice); invoices marked paid outside Stripe
+(`invoice.paid` without a PaymentIntent) are not relayed — Payment Links never create them.
 
 Credentials (2026-11-29): Kafka user `stripe-relay` (write `commerce.events.v1` only; Infisical `/aiven`
 `KAFKA_STRIPE_RELAY_*`) and an R2 token `stripe-relay-r2-hooks` scoped to this bucket (Infisical `/stripe-relay`),

@@ -6,14 +6,16 @@ so the existing consumers pick them up unchanged: platform-event-notifier (💰 
 lake sink → sales marts → revenue page.
 
 - payment_intent.succeeded → payment.intent.succeeded (amount_received)
-- charge.refunded          → payment.refund.succeeded (this event's refunded delta, taken from
-                             data.previous_attributes.amount_refunded, so a partial refund counts once)
+- refund.created / refund.updated with status succeeded → payment.refund.succeeded (one per re_… id;
+                             a pending PromptPay refund waits for its refund.updated)
 
 Test-mode events are skipped. Every direct sale uses workspace_id "stripe-direct": a Payment Link
 buyer has no platform workspace (the sales marts require a non-empty id).
 
 After the broker acknowledges an envelope, a marker control/stripe-relay/sent/<envelope-id> is written,
-so a rerun never sends it again (Kafka consumers dedupe on the envelope id anyway). The public CI log
+so a rerun never sends it again; once every envelope of a raw event is sent, control/stripe-relay/seen/<file>
+is written so later runs skip the file without reading it. Known gap: if the marker write fails right after
+an ack, the next run sends that envelope again (the sales marts dedupe on the id; Telegram may ping twice). The public CI log
 gets counts only: no amounts, ids or customer data.
 """
 
@@ -33,6 +35,7 @@ PRODUCER = "platform-webhooks-worker/stripe-relay"
 WORKSPACE = "stripe-direct"
 SOURCE_PREFIX = "bronze/stripe/"
 MARKER_PREFIX = "control/stripe-relay/sent/"
+SEEN_PREFIX = "control/stripe-relay/seen/"
 
 
 def _iso(epoch: int) -> str:
@@ -65,26 +68,26 @@ def envelopes_for(event: Mapping[str, Any]) -> list[dict[str, Any]]:
                      "currency": currency, "provider": "stripe"},
         }]
 
-    if kind == "charge.refunded":
+    if kind in ("refund.created", "refund.updated"):
+        # One envelope per refund, only once it has succeeded: PromptPay refunds start pending and can
+        # fail, so charge.refunded (which moves amount_refunded early) is not proof of money returned.
+        refund = obj.get("id")
         intent = obj.get("payment_intent")
-        total = obj.get("amount_refunded")
-        previous = ((event.get("data") or {}).get("previous_attributes") or {}).get("amount_refunded", 0)
+        amount = obj.get("amount")
         currency = obj.get("currency")
-        if not intent or not isinstance(total, int) or not isinstance(previous, int) or not currency:
-            return []
-        delta = total - previous
-        if delta <= 0:
+        if obj.get("status") != "succeeded" or not refund or not intent or not isinstance(amount, int) \
+                or amount <= 0 or not currency:
             return []
         return [{
-            "id": f"payment.refund.succeeded:stripe:{event['id']}",
+            "id": f"payment.refund.succeeded:stripe:{refund}",
             "type": "payment.refund.succeeded",
             "version": 1,
             "occurred_at": occurred,
             "producer": PRODUCER,
             "correlation_id": intent,
             "causation_id": f"payment.intent.succeeded:stripe:{intent}",
-            "data": {"workspace_id": WORKSPACE, "intent_id": intent, "refund_id": f"stripe:{event['id']}",
-                     "amount": delta, "currency": currency},
+            "data": {"workspace_id": WORKSPACE, "intent_id": intent, "refund_id": refund,
+                     "amount": amount, "currency": currency},
         }]
 
     return []
@@ -96,11 +99,18 @@ def relay(
     read: Callable[[str], bytes],
     publish: Callable[[str, dict[str, Any]], None],
     mark: Callable[[str], None],
+    seen: set[str] | None = None,
+    mark_seen: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
     """Publish every unsent envelope; mark each one only after the broker acknowledged it."""
-    counts = {"events_seen": 0, "published": 0, "already_sent": 0, "skipped": 0, "unreadable": 0}
+    seen = set() if seen is None else seen
+    counts = {"events_seen": 0, "published": 0, "already_sent": 0, "skipped": 0, "unreadable": 0, "files_done": 0}
     for key in sorted(keys):
         if not key.endswith(".json"):
+            continue
+        name = key[len(SOURCE_PREFIX):] if key.startswith(SOURCE_PREFIX) else key
+        if name in seen:
+            counts["files_done"] += 1
             continue
         counts["events_seen"] += 1
         try:
@@ -119,6 +129,9 @@ def relay(
             mark(envelope["id"])
             sent.add(envelope["id"])
             counts["published"] += 1
+        if mark_seen is not None:
+            mark_seen(name)
+        seen.add(name)
     return counts
 
 
@@ -173,6 +186,7 @@ def main() -> int:
                       aws_secret_access_key=env["STRIPE_RELAY_S3_SECRET_ACCESS_KEY"])
     try:
         sent = {key[len(MARKER_PREFIX):] for key in _list(s3, bucket, MARKER_PREFIX)}
+        seen = {key[len(SEEN_PREFIX):] for key in _list(s3, bucket, SEEN_PREFIX)}
         keys = _list(s3, bucket, SOURCE_PREFIX)
         publish, close = _kafka_publisher(env)
         try:
@@ -182,6 +196,8 @@ def main() -> int:
                 read=lambda key: s3.get_object(Bucket=bucket, Key=key)["Body"].read(),
                 publish=publish,
                 mark=lambda envelope_id: s3.put_object(Bucket=bucket, Key=MARKER_PREFIX + envelope_id, Body=b""),
+                seen=seen,
+                mark_seen=lambda name: s3.put_object(Bucket=bucket, Key=SEEN_PREFIX + name, Body=b""),
             )
         finally:
             close()
