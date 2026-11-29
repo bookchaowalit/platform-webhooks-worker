@@ -51,7 +51,8 @@ const textEvent = (t: string): LineEvent => ({
 
 test('intent: follow, price words and the offers postback show offers; groups are ignored', () => {
   assert.equal(intentOf({ type: 'follow', replyToken: 'r', source: { type: 'user', userId: USER } }), 'offers');
-  assert.equal(intentOf(textEvent('ขอดูราคาหน่อยครับ')), 'offers');
+  assert.equal(intentOf(textEvent('ดูราคาครับ')), 'offers');
+  assert.equal(intentOf(textEvent('ดูแพ็กเกจและราคา')), 'offers');
   assert.equal(intentOf(textEvent('Pricing?')), 'offers');
   assert.equal(intentOf(textEvent('สวัสดีครับ')), 'other');
   assert.equal(intentOf({ type: 'postback', replyToken: 'r', source: { type: 'user', userId: USER }, postback: { data: 'offers' } }), 'offers');
@@ -62,7 +63,9 @@ test('intent: follow, price words and the offers postback show offers; groups ar
 test('intent: after-sale messages go to a person, not to a new payment link; quote requests are their own intent', () => {
   for (const t of ['จ่ายแล้วครับ', 'โอนแล้วนะคะ', 'ขอคืนเงินมัดจำ', 'ขอใบเสร็จค่าบริการ', 'I paid already', 'refund please',
     'โอนมัดจำเรียบร้อยแล้วครับ', 'ซื้อไปแล้วแต่ยังไม่ได้รับงาน', 'จ่ายค่าแพ็กเกจไปแล้วครับ',
-    'ร้านผมขายเสื้อ อยากให้ลูกค้าสั่งซื้อผ่าน LINE', 'สนใจทำเว็บครับ']) {
+    'ร้านผมขายเสื้อ อยากให้ลูกค้าสั่งซื้อผ่าน LINE', 'สนใจทำเว็บครับ',
+    'ชำระค่าแพ็กเกจ\nเรียบร้อยแล้วครับ', 'ชำระค่าแพ็กเกจไปเมื่อวานครับ', 'อยากทำระบบให้ลูกค้าค้นหาราคาสินค้าได้',
+    'ราคาเท่าไหร่ครับ']) {
     assert.equal(intentOf(textEvent(t)), 'other', t);
   }
   assert.equal(intentOf(textEvent('ขอใบเสนอราคา: แชตบอท LINE OA')), 'quote');
@@ -109,7 +112,7 @@ test('details button ignores a pricing_url from the feed', () => {
 test('respond: a price question replies with the carousel and maps a random ref to the user', async () => {
   const { fetcher, calls } = fakeFetch();
   const { bucket, puts } = makeBucket();
-  await respond(textEvent('ราคาเท่าไหร่'), { LINE_BUCKET: bucket, LINE_CHANNEL_SECRET: channelKey, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+  await respond(textEvent('ดูราคา'), { LINE_BUCKET: bucket, LINE_CHANNEL_SECRET: channelKey, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
   const replyCall = calls.find((c) => c.url === LINE_REPLY_URL);
   assert.ok(replyCall);
   assert.equal((replyCall.init?.headers as Record<string, string>).authorization, `Bearer ${accessValue}`);
@@ -271,6 +274,26 @@ test('/line: each one-to-one event is stored under its own id in the LINE bucket
   assert.deepEqual(JSON.parse(events[0].value), first);
   assert.ok(!puts.some((p) => p.value.includes('ข้อความในกลุ่ม')));
   assert.deepEqual(hookPuts, [], 'nothing from LINE lands in the Stripe hooks bucket');
+});
+
+test('/line: one customer\'s quote request is handled before their next message in the same webhook', async () => {
+  const quote = { ...textEvent('ขอใบเสนอราคา: แชตบอท LINE OA'), webhookEventId: 'Q1', timestamp: 1 };
+  const detail = { ...textEvent('ร้านขายเสื้อ อยากให้ลูกค้าดูราคาสินค้าได้'), replyToken: 'rt-2', webhookEventId: 'Q2', timestamp: 2 };
+  const body = JSON.stringify({ events: [quote, detail] });
+  const marks = new Map<string, Date>();
+  const env = lineEnv({
+    LINE_BUCKET: {
+      async put(key: string) { marks.set(key, new Date()); return null; },
+      async head(key: string) { const d = marks.get(key); return d ? { uploaded: d } : null; },
+    },
+  }).env;
+  await withFakeGlobalFetch(async (calls) => {
+    const pending: Promise<unknown>[] = [];
+    await handleRequest(linePost(body, await computeLineSignature(channelKey, body)), env, { waitUntil: (p) => { pending.push(p); } });
+    await Promise.all(pending);
+    const replies = calls.filter((c) => c.url === LINE_REPLY_URL).map((c) => JSON.parse(String(c.init?.body)).replyToken);
+    assert.deepEqual(replies, ['rt-1'], 'only the quote reply; the detail message waits for the owner');
+  });
 });
 
 test('/line: a chunked body over the cap is refused while streaming', async () => {

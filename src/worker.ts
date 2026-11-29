@@ -288,7 +288,16 @@ async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike,
     await Promise.all(direct.slice(i, i + 10).map(async (event) =>
       bucket.put(await lineEventKey(event, nowMs), JSON.stringify(event), { httpMetadata: { contentType: 'application/json' } })));
   }
-  for (const event of direct) ctx.waitUntil(respond(event, env));
+  // One customer's events are answered in order (a quote request must set its quiet-window marker before
+  // the next message is read); different customers are answered in parallel.
+  const byUser = new Map<string, LineEvent[]>();
+  for (const event of direct) {
+    const key = event.source?.userId ?? '';
+    byUser.set(key, [...(byUser.get(key) ?? []), event]);
+  }
+  for (const events of byUser.values()) {
+    ctx.waitUntil((async () => { for (const event of events) await respond(event, env); })());
+  }
   return json({ received: true });
 }
 

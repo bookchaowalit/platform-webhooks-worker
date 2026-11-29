@@ -94,16 +94,17 @@ set as `STRIPE_RELAY_*` repo secrets. Tests: `cd relay && uv run pytest`.
 `src/line.ts` answers the agency LINE OA through the Messaging API webhook
 `https://hooks.bookchaowalit.com/line`:
 
-- Adding the OA, a rich-menu postback `offers`, or an explicit price question (ราคา, แพ็กเกจ, เท่าไหร่,
-  ค่าบริการ, price, how much …; never ซื้อ / สั่ง / มัดจำ, which appear in project descriptions)
+- Adding the OA, the postback `offers` (rich menu / quick reply), or a message that is exactly a short
+  command (ดูราคา, ราคา, แพ็กเกจ, ดูแพ็กเกจและราคา, price, pricing …; polite endings ignored)
   → a Flex carousel of every offer. Build offers lead with "ขอใบเสนอราคา" (the terms say the deposit is
   paid after the quote is agreed) and keep the live deposit link as a secondary "ตกลงใบเสนอราคาแล้ว" button;
   SEO plans are fixed-price and link straight to Stripe (one-off: card / PromptPay, monthly: card only).
-  After-sale messages ("โอนมัดจำเรียบร้อยแล้ว", "ซื้อไปแล้ว…", คืนเงิน, ใบเสร็จ, refund …) never get a payment
-  link; they get the acknowledgement and wait for the owner.
+  Free text is never read for intent (a project description that mentions ราคา, or "ชำระไปเมื่อวาน" after
+  a payment, must reach a person): it gets the acknowledgement with a "ดูแพ็กเกจและราคา" quick reply.
 - "ขอใบเสนอราคา" gets a reply asking for the project details and opens a 7-day quiet window
   (`control/line/quoting/<userId>`): text in that window gets no catalog and no auto reply, the owner answers;
-  the rich-menu postback still shows the catalog. Prices and links come from
+  the rich-menu postback still shows the catalog. One customer's events in a webhook are answered in
+  order; different customers in parallel. Prices and links come from
   `https://agency.bookchaowalit.com/offers.json` (built from agency-main-web `lib/offers.ts`, edge
   cache 5 min), so LINE shows exactly what `/pricing` shows. If that file is down or malformed the
   bot sends a plain link to `/pricing` instead.

@@ -96,12 +96,16 @@ export async function verifyLineSignature(header: string | null, rawBody: string
 
 // --- what the customer asked for ---------------------------------------------------------------
 
-// The catalog (with payment links) is sent only for an explicit price question, the follow event or the
-// rich-menu postback. Words like ซื้อ / สั่ง / มัดจำ appear just as often in project descriptions and
-// after-sale messages, so they never trigger it.
-const PRICE_ASK = /(ราคา|แพ็?[กค]เกจ|แพคเกจ|เท่าไ[หร]|ค่าบริการ|price|pricing|packages?\b|how much)/i;
-// "โอนมัดจำเรียบร้อยแล้ว", "ซื้อไปแล้วแต่ยังไม่ได้รับงาน", "ขอคืนเงิน": a person answers these.
-const AFTER_SALE = /((จ่าย|โอน|ชำระ|ซื้อ|สั่ง).{0,30}(แล้ว|เรียบร้อย))|คืนเงิน|ยกเลิก|ใบเสร็จ|ใบกำกับ|สลิป|\b(paid|refund|receipt|invoice|cancel)/i;
+// The catalog (with payment links) goes out only on the follow event, the rich-menu / quick-reply
+// postback `offers`, or a message that is exactly one of these short commands (what the rich menu sends).
+// Free text is never read for intent: "ราคา" inside a project description or "ชำระไปเมื่อวาน" after a
+// payment must reach a person, not trigger a fresh payment link. Such text gets the acknowledgement,
+// which carries the "ดูแพ็กเกจและราคา" quick reply.
+export const CATALOG_COMMANDS = ['ดูราคา', 'ราคา', 'ขอดูราคา', 'แพ็กเกจ', 'ดูแพ็กเกจ', 'ดูแพ็กเกจและราคา', 'แพ็กเกจและราคา',
+  'price', 'prices', 'pricing', 'packages'];
+const normalize = (t: string) => t.normalize('NFC').toLowerCase().replace(/[\s.!?,ๆ]+/g, '').replace(/(ครับ|ค่ะ|คะ|นะ|จ้า)$/u, '');
+const COMMAND_SET = new Set(CATALOG_COMMANDS.map(normalize));
+
 export const QUOTE_PREFIX = 'ขอใบเสนอราคา';
 /** After a quote request, free text is the project description: no catalog, no auto replies, for this long. */
 export const QUOTING_SECONDS = 7 * 24 * 60 * 60;
@@ -116,8 +120,7 @@ export function intentOf(event: LineEvent): Intent {
   if (event.message?.type !== 'text') return 'other';
   const text = (event.message.text ?? '').trim();
   if (text.startsWith(QUOTE_PREFIX)) return 'quote';
-  if (AFTER_SALE.test(text)) return 'other';
-  return PRICE_ASK.test(text) ? 'offers' : 'other';
+  return COMMAND_SET.has(normalize(text)) ? 'offers' : 'other';
 }
 
 // --- messages ----------------------------------------------------------------------------------
