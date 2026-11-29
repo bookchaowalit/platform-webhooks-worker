@@ -308,7 +308,9 @@ async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike,
 
 // Telegram sales bot (src/telegram.ts). Telegram retries a non-2xx, so storage happens before the 200.
 async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
-  if (!env.TELEGRAM_SALES_BOT_TOKEN || !env.TELEGRAM_SALES_WEBHOOK_SECRET || !env.TELEGRAM_BUCKET || !env.TELEGRAM_OWNER_CHAT_ID) {
+  // The owner chat must be a private user chat (positive id): replies are only read from there.
+  if (!env.TELEGRAM_SALES_BOT_TOKEN || !env.TELEGRAM_SALES_WEBHOOK_SECRET || !env.TELEGRAM_BUCKET
+      || !/^[1-9]\d{0,15}$/.test(env.TELEGRAM_OWNER_CHAT_ID ?? '')) {
     return reject(503, 'not_configured');
   }
   if (!verifyTelegramSecret(request.headers.get('x-telegram-bot-api-secret-token'), env.TELEGRAM_SALES_WEBHOOK_SECRET)) {
@@ -326,7 +328,9 @@ async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextL
   const chatType = update.message?.chat?.type ?? update.callback_query?.message?.chat?.type;
   if (chatType !== 'private') return json({ received: true }); // groups/channels: dropped unstored
   await env.TELEGRAM_BUCKET.put(updateKey(update, nowMs), JSON.stringify(update), { httpMetadata: { contentType: 'application/json' } });
-  ctx.waitUntil(handleUpdate(update, env));
+  // Handled before the 200 and the webhook is set with max_connections=1, so Telegram sends the next
+  // update only after this one is done: a chat's messages are processed strictly in order.
+  await handleUpdate(update, env);
   return json({ received: true });
 }
 

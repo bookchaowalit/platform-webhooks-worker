@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { handleUpdate, offersMessage, relayKey, type TelegramEnv, type TgUpdate } from '../src/telegram.js';
+import { handleUpdate, offersMessage, quoteCallback, relayKey, type TelegramEnv, type TgUpdate } from '../src/telegram.js';
 import { handleRequest, type Env } from '../src/worker.js';
 import type { OffersDoc } from '../src/line.js';
 
@@ -45,14 +45,18 @@ function memBucket(recent: string[] = []) {
   return {
     store,
     bucket: {
-      async put(key: string, value: string) { store.set(key, value); return null; },
+      async put(key: string, value: string, opts?: { onlyIf?: { etagDoesNotMatch?: string } }) {
+        if (opts?.onlyIf?.etagDoesNotMatch === '*' && store.has(key)) return null;
+        store.set(key, value);
+        return {};
+      },
       async head(key: string) { return recent.includes(key) || store.has(key) ? { uploaded: new Date() } : null; },
       async get(key: string) { const v = store.get(key); return v === undefined ? null : { text: async () => v }; },
     },
   };
 }
 
-function env(bucket = memBucket().bucket): TelegramEnv {
+function env(bucket: TelegramEnv["TELEGRAM_BUCKET"] = memBucket().bucket): TelegramEnv {
   return { TELEGRAM_BUCKET: bucket, TELEGRAM_SALES_BOT_TOKEN: botValue, TELEGRAM_OWNER_CHAT_ID: OWNER };
 }
 
@@ -170,6 +174,27 @@ test('a re-sent update_id is handled once', async () => {
   assert.equal(again.calls.length, 0);
 });
 
+test('callback_data is checked in bytes: a long multi-byte offer id falls back to a generic quote', () => {
+  assert.equal(quoteCallback('line-chatbot-sme-v1'), 'quote:line-chatbot-sme-v1');
+  assert.equal(quoteCallback('แพ็กเกจพิเศษสำหรับร้านค้า'), 'quote:');
+});
+
+test('relay mapping cannot be saved → the customer is told to email, no ack', async () => {
+  const store = new Map<string, string>();
+  const bucket = {
+    async put(key: string, value: string, opts?: { onlyIf?: { etagDoesNotMatch?: string } }) {
+      if (key.startsWith('control/telegram/relay/')) throw new Error('r2 down');
+      if (opts?.onlyIf && store.has(key)) return null;
+      store.set(key, value); return {};
+    },
+    async head() { return null; },
+  };
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate(textUpdate('สวัสดี'), env(bucket), fetcher);
+  assert.match(String(calls.at(-1)!.body.text), /bookchaowalit\.work@gmail\.com/);
+  assert.ok(!store.has(`control/telegram/acked/${CUSTOMER}`));
+});
+
 test('group messages are ignored', async () => {
   const { fetcher, calls } = fakeFetch();
   await handleUpdate({ update_id: 3, message: { message_id: 1, chat: { id: -5, type: 'group' }, text: 'ดูราคา' } }, env(), fetcher);
@@ -226,5 +251,8 @@ test('/telegram: wrong or missing secret → 401; group update → 200 unstored;
   assert.equal(store.size, 0);
   assert.equal((await handleRequest(post(body, hookSecret), routeEnv({ TELEGRAM_BUCKET: undefined }).env, { waitUntil() {} })).status, 503);
   assert.equal((await handleRequest(post(body, hookSecret), routeEnv({ TELEGRAM_OWNER_CHAT_ID: undefined }).env, { waitUntil() {} })).status, 503);
+  for (const bad of ['-1001234', '@channel', '0']) {
+    assert.equal((await handleRequest(post(body, hookSecret), routeEnv({ TELEGRAM_OWNER_CHAT_ID: bad }).env, { waitUntil() {} })).status, 503, bad);
+  }
   assert.equal((await handleRequest(new Request('https://hooks.example.com/telegram'), e, { waitUntil() {} })).status, 405);
 });

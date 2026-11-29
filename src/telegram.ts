@@ -69,6 +69,12 @@ export function verifyTelegramSecret(header: string | null, secret: string): boo
 
 // --- messages ------------------------------------------------------------------------------------
 
+/** Telegram allows 1–64 bytes of callback_data; an id that does not fit falls back to a generic quote. */
+export function quoteCallback(offerId: string): string {
+  const data = `quote:${offerId}`;
+  return new TextEncoder().encode(data).byteLength <= 64 ? data : 'quote:';
+}
+
 const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const OFFERS_BUTTON: Button = { text: 'ดูแพ็กเกจและราคา', callback_data: 'offers' };
 
@@ -79,7 +85,7 @@ export function offersMessage(chatId: number, doc: OffersDoc, ref: string | unde
     lines.push(`<b>${esc(o.thaiName)}</b>`,
       `เริ่มต้น ${formatThb(o.fromThb)} (สูงสุดราว ${formatThb(o.toThb)} ตามขอบเขต) · มัดจำ ${formatThb(o.depositThb)}`, '');
     keyboard.push([
-      { text: `ขอใบเสนอราคา · ${o.name}`.slice(0, 60), callback_data: `quote:${o.id}`.slice(0, 64) },
+      { text: `ขอใบเสนอราคา · ${o.name}`.slice(0, 60), callback_data: quoteCallback(o.id) },
       { text: `ตกลงแล้ว: มัดจำ ${formatThb(o.depositThb)}`, url: withReference(o.depositUrl, ref, 'tg') },
     ]);
   }
@@ -194,10 +200,23 @@ async function relayToOwner(env: TelegramEnv, msg: TgMessage, note: string, fetc
       text: `💬 ${note}${customerLabel(msg.from, msg.chat.id)}${page}\n\n${part}\n\n↩️ ตอบกลับข้อความนี้ (Reply) เพื่อส่งถึงลูกค้า`,
     }, fetcher);
     const id = sent.result?.message_id;
-    if (sent.ok && typeof id === 'number') await mark(env, relayKey(id), String(msg.chat.id));
-    else delivered = false;
+    // Without the mapping the owner's Reply cannot reach the customer, so it must be written.
+    if (!sent.ok || typeof id !== 'number' || !(await saveRelay(env, id, msg.chat.id))) delivered = false;
   }
   return delivered;
+}
+
+async function saveRelay(env: TelegramEnv, ownerMessageId: number, customerChatId: number): Promise<boolean> {
+  if (!env.TELEGRAM_BUCKET) return false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await env.TELEGRAM_BUCKET.put(relayKey(ownerMessageId), String(customerChatId), { httpMetadata: { contentType: 'text/plain' } });
+      return true;
+    } catch {
+      // retry
+    }
+  }
+  return false;
 }
 
 /** Shown when the owner could not be reached, so the customer is never told someone will answer. */
@@ -228,10 +247,12 @@ const updateMarker = (id: number) => `control/telegram/updates/${id}`;
 
 /** Telegram re-sends an update it did not get a 200 for: handle each update_id once. */
 export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: typeof fetch = fetch, nowMs = Date.now()): Promise<void> {
-  if (env.TELEGRAM_BUCKET?.head) {
-    const seen = await env.TELEGRAM_BUCKET.head(updateMarker(update.update_id)).catch(() => null);
-    if (seen) return;
-    await mark(env, updateMarker(update.update_id));
+  if (env.TELEGRAM_BUCKET) {
+    // Atomic claim: only the first request for an update_id gets to write the marker.
+    const claimed = await env.TELEGRAM_BUCKET.put(updateMarker(update.update_id), '', {
+      httpMetadata: { contentType: 'text/plain' }, onlyIf: { etagDoesNotMatch: '*' },
+    }).catch(() => null);
+    if (!claimed) return;
   }
   return handleOnce(update, env, fetcher, nowMs);
 }

@@ -147,7 +147,11 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
   window a typed price word also goes to the owner; `/prices` and the button still show the catalog).
 - Long customer messages reach the owner in parts under Telegram's 4,096-character cap, each reply-able. If the
   owner cannot be reached (no `/start`, bot blocked), the customer is told to email instead of being promised
-  an answer. Each `update_id` is handled once (`control/telegram/updates/<id>`), so a re-sent update sends nothing twice.
+  an answer. Each `update_id` is claimed once with an R2 conditional write (`control/telegram/updates/<id>`), so a
+  re-sent update sends nothing twice. A relayed message counts only once its reply mapping is saved.
+- Updates are handled before the 200 and the webhook must be set with `max_connections: 1`, so Telegram sends
+  the next update only after the previous one is done: one chat's messages are processed strictly in order.
+- `TELEGRAM_OWNER_CHAT_ID` must be a private user id (positive number); a group or channel id answers 503.
 - Only private chats are handled and stored (`bronze/telegram/YYYY/MM/DD/<update_id>.json`, R2 bucket
   `solo-empire-telegram`, binding `TELEGRAM_BUCKET`); groups and channels are dropped unstored.
 - Secrets: `TELEGRAM_SALES_BOT_TOKEN`, `TELEGRAM_SALES_WEBHOOK_SECRET` (checked against the

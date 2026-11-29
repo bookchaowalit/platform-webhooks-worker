@@ -16,7 +16,8 @@ const REPLY_TIMEOUT_MS = 10_000;
 const encoder = new TextEncoder();
 
 export interface LineBucket {
-  put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+  /** With onlyIf.etagDoesNotMatch '*', R2 writes only when the key is absent and returns null otherwise. */
+  put(key: string, value: string, options?: { httpMetadata?: { contentType?: string }; onlyIf?: { etagDoesNotMatch?: string } }): Promise<unknown>;
   head?(key: string): Promise<{ uploaded?: Date } | null>;
 }
 
