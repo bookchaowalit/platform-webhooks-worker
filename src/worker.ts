@@ -4,7 +4,7 @@
 
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
-import { lineObjectKey, respond, verifyLineSignature, type LineEvent } from './line.js';
+import { lineEventKey, respond, verifyLineSignature, type LineBucket, type LineEvent } from './line.js';
 
 export interface R2BucketLike {
   put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
@@ -24,6 +24,7 @@ export interface Env {
   FORWARD_URL?: string;
   FORWARD_TOKEN?: string;
   SENTRY_DSN?: string;
+  LINE_BUCKET?: LineBucket;
   LINE_CHANNEL_SECRET?: string;
   LINE_CHANNEL_ACCESS_TOKEN?: string;
   LINE_OFFERS_URL?: string;
@@ -124,12 +125,33 @@ export function summarize(event: StripeEvent) {
   };
 }
 
-async function readLimitedBody(request: Request): Promise<string | null> {
+/** Reads at most MAX_BODY_BYTES, stopping the stream as soon as it is exceeded (chunked bodies too). */
+export async function readCappedBytes(request: Request, max = MAX_BODY_BYTES): Promise<Uint8Array | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
-  if (declared > MAX_BODY_BYTES) return null;
-  const buffer = await request.arrayBuffer();
-  if (buffer.byteLength > MAX_BODY_BYTES) return null;
-  return new TextDecoder().decode(buffer);
+  if (declared > max) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
+  return out;
+}
+
+async function readLimitedBody(request: Request): Promise<string | null> {
+  const bytes = await readCappedBytes(request);
+  return bytes === null ? null : new TextDecoder().decode(bytes);
 }
 
 // ADR-0008 envelope. `id` reuses the Stripe event id, so consumers dedupe on it.
@@ -242,11 +264,9 @@ async function handleStripe(request: Request, env: Env, ctx: ExecutionContextLik
 
 // LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
 async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
-  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN) return reject(503, 'not_configured');
-  const declared = Number(request.headers.get('content-length') ?? '0');
-  if (declared > MAX_BODY_BYTES) return reject(413, 'payload_too_large');
-  const bytes = new Uint8Array(await request.arrayBuffer());
-  if (bytes.byteLength > MAX_BODY_BYTES) return reject(413, 'payload_too_large');
+  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_BUCKET) return reject(503, 'not_configured');
+  const bytes = await readCappedBytes(request);
+  if (bytes === null) return reject(413, 'payload_too_large');
   // The signature covers the exact bytes LINE sent, so check it before decoding.
   if (!(await verifyLineSignature(request.headers.get('x-line-signature'), bytes, env.LINE_CHANNEL_SECRET))) {
     return reject(400, 'invalid_signature');
@@ -262,11 +282,10 @@ async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike,
   // Only one-to-one chats with the OA are kept or answered; group and room traffic is dropped unstored.
   // The console's "Verify" button sends no events: answer 200 and store nothing.
   const direct = events.filter((e) => e?.source?.type === 'user');
-  if (direct.length === 0) return json({ received: true });
-  const stored = JSON.stringify({ events: direct });
-  await env.HOOKS_BUCKET.put(await lineObjectKey(direct, stored, nowMs), stored, {
-    httpMetadata: { contentType: 'application/json' },
-  });
+  const bucket = env.LINE_BUCKET;
+  for (const event of direct) {
+    await bucket.put(await lineEventKey(event, nowMs), JSON.stringify(event), { httpMetadata: { contentType: 'application/json' } });
+  }
   for (const event of direct) ctx.waitUntil(respond(event, env));
   return json({ received: true });
 }

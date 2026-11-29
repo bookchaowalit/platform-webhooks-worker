@@ -21,7 +21,8 @@ export interface LineBucket {
 }
 
 export interface LineEnv {
-  HOOKS_BUCKET: LineBucket;
+  /** Separate R2 bucket (solo-empire-line): chat data never shares a bucket with the Stripe relay's token. */
+  LINE_BUCKET?: LineBucket;
   LINE_CHANNEL_SECRET?: string;
   LINE_CHANNEL_ACCESS_TOKEN?: string;
   LINE_OFFERS_URL?: string;
@@ -98,7 +99,12 @@ export async function verifyLineSignature(header: string | null, rawBody: string
 const PRICE_WORDS = ['ราคา', 'แพ็กเกจ', 'แพคเกจ', 'แพ็คเกจ', 'ค่าใช้จ่าย', 'เท่าไหร่', 'เท่าไร', 'สนใจ', 'ซื้อ', 'สั่ง',
   'จ่าย', 'มัดจำ', 'บริการ', 'price', 'pricing', 'package', 'buy', 'offer'];
 
-export type Intent = 'offers' | 'other' | 'ignore';
+// After-sale messages ("โอนแล้ว", "ขอคืนเงิน") must reach a person, not get a fresh payment link.
+const AFTER_SALE_WORDS = ['จ่ายแล้ว', 'โอนแล้ว', 'ชำระแล้ว', 'คืนเงิน', 'ยกเลิก', 'ใบเสร็จ', 'สลิป', 'paid', 'refund',
+  'receipt', 'cancel'];
+export const QUOTE_PREFIX = 'ขอใบเสนอราคา';
+
+export type Intent = 'offers' | 'quote' | 'other' | 'ignore';
 
 export function intentOf(event: LineEvent): Intent {
   if (event.source?.type !== 'user' || !event.replyToken) return 'ignore'; // groups/rooms: stay quiet
@@ -106,7 +112,9 @@ export function intentOf(event: LineEvent): Intent {
   if (event.type === 'postback') return event.postback?.data === 'offers' ? 'offers' : 'other';
   if (event.type !== 'message') return 'ignore';
   if (event.message?.type !== 'text') return 'other';
-  const text = (event.message.text ?? '').toLowerCase();
+  const text = (event.message.text ?? '').trim().toLowerCase();
+  if (text.startsWith(QUOTE_PREFIX)) return 'quote';
+  if (AFTER_SALE_WORDS.some((w) => text.includes(w))) return 'other';
   return PRICE_WORDS.some((w) => text.includes(w)) ? 'offers' : 'other';
 }
 
@@ -133,6 +141,8 @@ const text = (t: string, size = 'sm', extra: Record<string, unknown> = {}) =>
   ({ type: 'text', text: t, size, wrap: true, ...extra });
 const button = (label: string, uri: string, style: 'primary' | 'link' = 'primary') =>
   ({ type: 'button', style, height: 'sm', action: { type: 'uri', label, uri } });
+const say = (label: string, message: string) =>
+  ({ type: 'button', style: 'primary', height: 'sm', action: { type: 'message', label, text: message } });
 
 function buildBubble(o: BuildOffer, ref: string | undefined, pricing: string) {
   return {
@@ -150,7 +160,9 @@ function buildBubble(o: BuildOffer, ref: string | undefined, pricing: string) {
     footer: {
       type: 'box', layout: 'vertical', spacing: 'sm',
       contents: [
-        button(`จ่ายมัดจำ ${formatThb(o.depositThb)}`, withReference(o.depositUrl, ref)),
+        // Build work is quoted first (terms: the deposit starts work after the quote is agreed).
+        say('ขอใบเสนอราคา', `${QUOTE_PREFIX}: ${o.thaiName}`.slice(0, 300)),
+        button(`ตกลงใบเสนอราคาแล้ว: จ่ายมัดจำ ${formatThb(o.depositThb)}`.slice(0, 40), withReference(o.depositUrl, ref), 'link'),
         button('ดูรายละเอียดและเงื่อนไข', pricing, 'link'),
       ],
     },
@@ -191,13 +203,17 @@ export function offersMessages(doc: OffersDoc, ref: string | undefined) {
   if (bubbles.length === 0 || bubbles.length > 12
       || encoder.encode(JSON.stringify(bubbles)).byteLength > MAX_CAROUSEL_BYTES) return fallbackOffersMessages();
   return [
-    { type: 'text', text: 'แพ็กเกจและราคาครับ 👇 กดจ่ายมัดจำได้เลย (บัตร / PromptPay) หรือพิมพ์คำถามทิ้งไว้ ทีมงานจะตอบในแชตนี้ภายใน 2 วันทำการ' },
+    { type: 'text', text: 'แพ็กเกจและราคาครับ 👇\nงานระบบ: กด "ขอใบเสนอราคา" แล้วเล่างานที่อยากได้ ทีมงานจะคุยขอบเขตและส่งใบเสนอราคาในแชตนี้ภายใน 2 วันทำการ มัดจำ 50% จ่ายหลังตกลงใบเสนอราคาแล้ว\nรายงาน SEO: ราคาคงที่ จ่ายได้ทันที (บัตร / PromptPay)' },
     { type: 'flex', altText: 'แพ็กเกจและราคา', contents: { type: 'carousel', contents: bubbles } },
   ];
 }
 
 export function fallbackOffersMessages() {
   return [{ type: 'text', text: `ดูแพ็กเกจ ราคา และปุ่มชำระเงินได้ที่ ${PRICING_URL}` }];
+}
+
+export function quoteMessages() {
+  return [{ type: 'text', text: 'รับเรื่องขอใบเสนอราคาแล้วครับ ช่วยเล่าสั้น ๆ ว่าธุรกิจทำอะไร อยากให้ระบบช่วยงานไหน และอยากเริ่มใช้เมื่อไร ทีมงานจะคุยขอบเขตและส่งใบเสนอราคาในแชตนี้ภายใน 2 วันทำการ' }];
 }
 
 export function ackMessages() {
@@ -210,19 +226,21 @@ export function ackMessages() {
 
 // --- I/O ---------------------------------------------------------------------------------------
 
-const STRIPE_LINK = /^https:\/\/buy\.stripe\.com\/[A-Za-z0-9]+$/;
+const STRIPE_LINK = /^https:\/\/buy\.stripe\.com\/[A-Za-z0-9]{1,200}$/;
+const stripeLink = (v: unknown) => typeof v === 'string' && STRIPE_LINK.test(v);
 const shortText = (v: unknown, max: number) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 const amount = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v > 0 && v < 10_000_000;
 
 export function isOffersDoc(v: unknown): v is OffersDoc {
   const d = v as OffersDoc;
   if (!d || d.version !== 1 || !Array.isArray(d.build_offers) || !Array.isArray(d.seo_plans)) return false;
-  if (d.build_offers.length === 0 || d.build_offers.length + (d.seo_plans.length ? 1 : 0) > 12) return false;
+  const bubbles = d.build_offers.length + (d.seo_plans.length ? 1 : 0);
+  if (bubbles === 0 || bubbles > 12 || d.seo_plans.length > 3) return false;
   return d.build_offers.every((o) => !!o && shortText(o.thaiName, 80) && shortText(o.summary, 300)
       && amount(o.fromThb) && amount(o.toThb) && amount(o.depositThb) && amount(o.maintenanceThb)
-      && STRIPE_LINK.test(String(o.depositUrl)))
+      && stripeLink(o.depositUrl))
     && d.seo_plans.every((p) => !!p && shortText(p.name, 30) && amount(p.thb) && typeof p.monthly === 'boolean'
-      && STRIPE_LINK.test(String(p.thbUrl)));
+      && stripeLink(p.thbUrl));
 }
 
 export async function loadOffers(env: LineEnv, fetcher: typeof fetch = fetch): Promise<OffersDoc | null> {
@@ -260,9 +278,9 @@ const ackKey = (userId: string) => `control/line/acked/${userId}`;
 
 /** Acknowledge free text at most once a day per customer, so a live conversation is not spammed. */
 async function shouldAck(env: LineEnv, userId: string | undefined, nowMs: number): Promise<boolean> {
-  if (!userId || !env.HOOKS_BUCKET.head) return true;
+  if (!userId || !env.LINE_BUCKET?.head) return true;
   try {
-    const marker = await env.HOOKS_BUCKET.head(ackKey(userId));
+    const marker = await env.LINE_BUCKET?.head(ackKey(userId));
     if (marker?.uploaded && nowMs - marker.uploaded.getTime() < ACK_EVERY_SECONDS * 1000) return false;
   } catch {
     return true;
@@ -277,10 +295,10 @@ export async function respond(event: LineEvent, env: LineEnv, fetcher: typeof fe
   if (intent === 'offers') {
     const doc = await loadOffers(env, fetcher);
     let ref: string | undefined;
-    if (doc && userId) {
+    if (doc && userId && env.LINE_BUCKET) {
       const candidate = newReference();
       try {
-        await env.HOOKS_BUCKET.put(refKey(candidate), JSON.stringify({ line_user_id: userId, created_at: new Date(nowMs).toISOString() }),
+        await env.LINE_BUCKET.put(refKey(candidate), JSON.stringify({ line_user_id: userId, created_at: new Date(nowMs).toISOString() }),
           { httpMetadata: { contentType: 'application/json' } });
         ref = candidate;
       } catch {
@@ -290,18 +308,25 @@ export async function respond(event: LineEvent, env: LineEnv, fetcher: typeof fe
     await reply(env, event.replyToken, doc ? offersMessages(doc, ref) : fallbackOffersMessages(), fetcher);
     return;
   }
+  if (intent === 'quote') {
+    // A quote request always gets an answer; it also counts as today's acknowledgement.
+    if ((await reply(env, event.replyToken, quoteMessages(), fetcher)) && userId) {
+      await env.LINE_BUCKET?.put(ackKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
+    }
+    return;
+  }
   if (!(await shouldAck(env, userId, nowMs))) return;
   if ((await reply(env, event.replyToken, ackMessages(), fetcher)) && userId) {
-    await env.HOOKS_BUCKET.put(ackKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
+    await env.LINE_BUCKET?.put(ackKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
   }
 }
 
-export function lineObjectKey(events: LineEvent[], rawBody: string, nowMs: number): Promise<string> | string {
-  const first = events[0];
-  const d = new Date(first?.timestamp ?? nowMs);
+/** One object per event, named by its own webhookEventId (or a hash of the event when it has none). */
+export async function lineEventKey(event: LineEvent, nowMs: number): Promise<string> {
+  const d = new Date(typeof event.timestamp === 'number' ? event.timestamp : nowMs);
   const day = `${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')}`;
-  const id = first?.webhookEventId;
-  if (id && /^[0-9A-Za-z]+$/.test(id)) return `bronze/line/${day}/${id}.json`;
-  return crypto.subtle.digest('SHA-256', encoder.encode(rawBody)).then((h) =>
-    `bronze/line/${day}/sha256-${Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, '0')).join('')}.json`);
+  const id = event.webhookEventId;
+  if (typeof id === 'string' && /^[0-9A-Za-z]{1,64}$/.test(id)) return `bronze/line/${day}/${id}.json`;
+  const h = await crypto.subtle.digest('SHA-256', encoder.encode(JSON.stringify(event)));
+  return `bronze/line/${day}/sha256-${Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, '0')).join('')}.json`;
 }

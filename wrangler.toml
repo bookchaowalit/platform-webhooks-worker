@@ -18,6 +18,12 @@ routes = [
 binding = "HOOKS_BUCKET"
 bucket_name = "solo-empire-hooks"
 
+# LINE OA chat data (src/line.ts) lives in its own bucket, so the stripe-relay R2 token (scoped to
+# solo-empire-hooks) can never read customer chats. Created once with: wrangler r2 bucket create solo-empire-line
+[[r2_buckets]]
+binding = "LINE_BUCKET"
+bucket_name = "solo-empire-line"
+
 # ADR-0008 queue plane. Created once with:
 #   wrangler queues create hooks-inbound && wrangler queues create hooks-inbound-dlq
 [[queues.producers]]
