@@ -280,3 +280,13 @@ test('a typed quote request inside the quiet window only reaches the owner', asy
   await handleUpdate(textUpdate('ขอใบเสนอราคาเดิมอีกครั้งครับ'), env(b.bucket), fetcher);
   assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER]);
 });
+
+test('a photo without caption is copied to the owner and is reply-able', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch();
+  const u: TgUpdate = { update_id: 99001, message: { message_id: 55, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER } } };
+  await handleUpdate(u, env(b.bucket), fetcher);
+  const copy = calls.find((c) => c.method === 'copyMessage');
+  assert.deepEqual(copy?.body, { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 55 });
+  assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
+});

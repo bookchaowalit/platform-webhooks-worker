@@ -192,9 +192,16 @@ export function chunks(text: string, size = RELAY_CHUNK): string[] {
 /** Forward a customer's message to the owner (split if long) and remember where replies should go. */
 async function relayToOwner(env: TelegramEnv, msg: TgMessage, note: string, fetcher: typeof fetch): Promise<boolean> {
   if (!env.TELEGRAM_OWNER_CHAT_ID) return false;
-  const body = msg.text ?? msg.caption ?? '(ไฟล์/สติกเกอร์ ดูในแชตไม่ได้ ขอให้ลูกค้าพิมพ์แทน)';
+  const hasMedia = msg.text === undefined && msg.message_id > 0;
+  const body = msg.text ?? msg.caption ?? '(รูป / ไฟล์ / สติกเกอร์ ส่งต่อให้ด้านล่าง)';
   const parts = chunks(body);
   let delivered = true;
+  // Photos, files and stickers: copy the original into the owner chat as well, reply-able like text.
+  if (hasMedia) {
+    const copied = await tgCall(env, 'copyMessage', { chat_id: env.TELEGRAM_OWNER_CHAT_ID, from_chat_id: msg.chat.id, message_id: msg.message_id }, fetcher);
+    const id = copied.result?.message_id;
+    if (!copied.ok || typeof id !== 'number' || !(await saveRelay(env, id, msg.chat.id))) delivered = false;
+  }
   for (const [i, part] of parts.entries()) {
     const page = parts.length > 1 ? ` [${i + 1}/${parts.length}]` : '';
     const sent = await tgCall(env, 'sendMessage', {
