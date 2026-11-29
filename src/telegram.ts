@@ -249,9 +249,11 @@ const updateMarker = (id: number) => `control/telegram/updates/${id}`;
 export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: typeof fetch = fetch, nowMs = Date.now()): Promise<void> {
   if (env.TELEGRAM_BUCKET) {
     // Atomic claim: only the first request for an update_id gets to write the marker.
+    // A write error throws (the route answers 503 and Telegram re-sends); only a failed
+    // precondition (null) means the update was already claimed.
     const claimed = await env.TELEGRAM_BUCKET.put(updateMarker(update.update_id), '', {
       httpMetadata: { contentType: 'text/plain' }, onlyIf: { etagDoesNotMatch: '*' },
-    }).catch(() => null);
+    });
     if (!claimed) return;
   }
   return handleOnce(update, env, fetcher, nowMs);

@@ -244,7 +244,7 @@ export function isOffersDoc(v: unknown): v is OffersDoc {
   if (!d || d.version !== 1 || !Array.isArray(d.build_offers) || !Array.isArray(d.seo_plans)) return false;
   const bubbles = d.build_offers.length + (d.seo_plans.length ? 1 : 0);
   if (bubbles === 0 || bubbles > 12 || d.seo_plans.length > 3) return false;
-  return d.build_offers.every((o) => !!o && shortText(o.thaiName, 80) && shortText(o.summary, 300)
+  return d.build_offers.every((o) => !!o && shortText(o.id, 40) && /^[a-z0-9-]+$/.test(o.id) && shortText(o.name, 60) && shortText(o.thaiName, 80) && shortText(o.summary, 300)
       && amount(o.fromThb) && amount(o.toThb) && amount(o.depositThb) && amount(o.maintenanceThb)
       && stripeLink(o.depositUrl))
     && d.seo_plans.every((p) => !!p && shortText(p.name, 30) && amount(p.thb) && typeof p.monthly === 'boolean'

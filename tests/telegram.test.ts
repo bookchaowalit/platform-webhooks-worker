@@ -256,3 +256,10 @@ test('/telegram: wrong or missing secret → 401; group update → 200 unstored;
   }
   assert.equal((await handleRequest(new Request('https://hooks.example.com/telegram'), e, { waitUntil() {} })).status, 405);
 });
+
+test('/telegram: an R2 error on the update claim answers 503 so Telegram re-sends', async () => {
+  const { env: e } = routeEnv();
+  const failing = { ...e.TELEGRAM_BUCKET!, async put(key: string) { if (key.startsWith('control/telegram/updates/')) throw new Error('r2 down'); return {}; } };
+  const res = await handleRequest(post(JSON.stringify(textUpdate('สวัสดี')), hookSecret), { ...e, TELEGRAM_BUCKET: failing }, { waitUntil() {} });
+  assert.equal(res.status, 503);
+});

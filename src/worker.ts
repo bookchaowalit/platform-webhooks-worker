@@ -330,7 +330,11 @@ async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextL
   await env.TELEGRAM_BUCKET.put(updateKey(update, nowMs), JSON.stringify(update), { httpMetadata: { contentType: 'application/json' } });
   // Handled before the 200 and the webhook is set with max_connections=1, so Telegram sends the next
   // update only after this one is done: a chat's messages are processed strictly in order.
-  await handleUpdate(update, env);
+  try {
+    await handleUpdate(update, env);
+  } catch {
+    return reject(503, 'claim_failed'); // Telegram re-sends the update
+  }
   return json({ received: true });
 }
 

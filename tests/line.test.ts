@@ -335,3 +335,8 @@ test('/line: console verify (no events) → 200 without a write; unconfigured �
   const get = await handleRequest(new Request('https://hooks.example.com/line'), env, { waitUntil() {} });
   assert.equal(get.status, 405);
 });
+
+test('offers check: build offers need a slug id and a name', () => {
+  assert.ok(!isOffersDoc({ ...doc, build_offers: [{ ...doc.build_offers[0], name: undefined }] }));
+  assert.ok(!isOffersDoc({ ...doc, build_offers: [{ ...doc.build_offers[0], id: 'แพ็กเกจ' }] }));
+});

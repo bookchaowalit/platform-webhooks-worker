@@ -158,7 +158,13 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
   `X-Telegram-Bot-Api-Secret-Token` header; give the same value to `setWebhook` as `secret_token`) and
   `TELEGRAM_OWNER_CHAT_ID` (the owner must send /start to the bot once). Without any of them the route answers 503.
 
-Known gaps: the owner can relay text only (no photos/files); same retention and failed-send gaps as LINE.
+Known gaps (Codex review 2026-11-29, recorded rather than fixed):
+- the owner can relay text only (no photos/files); same retention and failed-send gaps as LINE;
+- delivery is at-most-once: the update is claimed before it is handled, so if the Worker dies between the
+  claim and the sends, the re-sent update does nothing (chosen over sending duplicates to customers);
+- LINE has no `max_connections`, so two webhook requests from one customer can still race on the quiet-window
+  marker (a quote request immediately followed by "ราคา" in a separate request); fixing it needs a per-user
+  lock such as a Durable Object.
 
 ## Owner deploy steps
 
