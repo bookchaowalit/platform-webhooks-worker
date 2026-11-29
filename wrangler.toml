@@ -1,8 +1,9 @@
 name = "solo-empire-hooks"
 main = "src/worker.ts"
 compatibility_date = "2026-10-04"
-# @sentry/cloudflare needs AsyncLocalStorage.
-compatibility_flags = ["nodejs_als"]
+# nodejs_compat: AsyncLocalStorage for @sentry/cloudflare, and node:crypto X509Certificate for the Alexa
+# request-signature check (src/alexa.ts).
+compatibility_flags = ["nodejs_compat"]
 # Off since 2026-11-04 (network NET-10): Stripe and every caller use the custom domain below.
 workers_dev = false
 
@@ -53,3 +54,4 @@ dead_letter_queue = "hooks-inbound-dlq"
 #   FORWARD_URL            optional, receiver for ADR-0008 envelopes (data = minimal event summary)
 #   FORWARD_TOKEN          optional, bearer credential for FORWARD_URL
 #   SENTRY_DSN             optional, error reporting (unset = off; errors only, see src/sentry.ts)
+#   ALEXA_SKILL_ID         required for /alexa, the skill's id (amzn1.ask.skill....); unset = 503

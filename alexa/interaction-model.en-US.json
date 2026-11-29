@@ -1,0 +1,161 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "solo empire agency",
+      "intents": [
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NavigateHomeIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        },
+        {
+          "name": "ListOffersIntent",
+          "slots": [],
+          "samples": [
+            "list offers",
+            "what do you offer",
+            "what are your packages",
+            "what services do you have",
+            "list your prices",
+            "what can you build",
+            "tell me your prices",
+            "what are your offers"
+          ]
+        },
+        {
+          "name": "OfferPriceIntent",
+          "slots": [
+            {
+              "name": "OfferName",
+              "type": "OFFER"
+            }
+          ],
+          "samples": [
+            "how much is {OfferName}",
+            "how much is the {OfferName}",
+            "price of {OfferName}",
+            "what is the price of the {OfferName}",
+            "tell me about {OfferName}",
+            "tell me about the {OfferName}",
+            "i want {OfferName}",
+            "i want a {OfferName}",
+            "send me the link for {OfferName}",
+            "buy {OfferName}",
+            "{OfferName}"
+          ]
+        }
+      ],
+      "types": [
+        {
+          "name": "OFFER",
+          "values": [
+            {
+              "id": "line-chatbot-sme-v1",
+              "name": {
+                "value": "line chatbot",
+                "synonyms": [
+                  "line oa chatbot",
+                  "line bot",
+                  "chat bot",
+                  "chatbot",
+                  "line o a chatbot"
+                ]
+              }
+            },
+            {
+              "id": "appointment-booking-line-v1",
+              "name": {
+                "value": "appointment booking",
+                "synonyms": [
+                  "booking system",
+                  "appointment booking system",
+                  "queue booking",
+                  "booking"
+                ]
+              }
+            },
+            {
+              "id": "business-website-v1",
+              "name": {
+                "value": "business website",
+                "synonyms": [
+                  "website",
+                  "business website and automation",
+                  "web site"
+                ]
+              }
+            },
+            {
+              "id": "sales-dashboard-line-v1",
+              "name": {
+                "value": "sales dashboard",
+                "synonyms": [
+                  "sales summary dashboard",
+                  "dashboard"
+                ]
+              }
+            },
+            {
+              "id": "custom-automation-v1",
+              "name": {
+                "value": "custom automation",
+                "synonyms": [
+                  "business automation",
+                  "custom business automation",
+                  "automation"
+                ]
+              }
+            },
+            {
+              "id": "seo-focused-start",
+              "name": {
+                "value": "focused start",
+                "synonyms": [
+                  "seo focused start",
+                  "seo audit",
+                  "seo check"
+                ]
+              }
+            },
+            {
+              "id": "seo-monthly-report",
+              "name": {
+                "value": "monthly report",
+                "synonyms": [
+                  "seo monthly report",
+                  "monthly seo report"
+                ]
+              }
+            },
+            {
+              "id": "seo-report-action-review",
+              "name": {
+                "value": "report and action review",
+                "synonyms": [
+                  "action review",
+                  "seo report and action review",
+                  "report plus action review"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -214,3 +214,44 @@ npx wrangler r2 bucket create solo-empire-hooks
 
 After a verified deploy, update the `hooks.bookchaowalit.com` entry status in
 `infra/platform/domains.yaml`.
+
+## Alexa skill (`POST /alexa`, smart speaker sales channel)
+
+`src/alexa.ts` is the endpoint of a custom Alexa skill, "Solo Empire Agency". It is English-only, because Alexa
+has no Thai voice. It reads the same offers as `/pricing` and the LINE / Telegram bots (`loadOffers`).
+- "list offers" speaks every package with its starting price.
+- "how much is the <offer>" speaks the price and puts the links in a card in the Alexa phone app. Build offers
+  are quote-first: the LINE OA link comes first, then the deposit link. SEO plans pay directly.
+- Stripe links are tagged `client_reference_id=alexa_card`. Nothing is charged by voice, and the skill does
+  not use in-skill purchasing.
+
+Every request is verified as Amazon requires for a self-hosted endpoint:
+- `SignatureCertChainUrl` is https on `s3.amazonaws.com` under `/echo.api/`.
+- The certificate chain is in date and its SAN is `echo-api.amazon.com`. Each certificate must be signed by
+  the next, up to a pinned Amazon Root CA 1–4 / Starfield G2 key (SPKI SHA-256 in `TRUSTED_ROOT_SPKI`).
+- `Signature-256` must verify over the raw body.
+- The request timestamp must be within 150 s, and the application id must equal `ALEXA_SKILL_ID`.
+
+Any failure answers 400; a worker without `ALEXA_SKILL_ID` answers 503. This needs the `nodejs_compat` flag,
+for `node:crypto` `X509Certificate`. It was checked in workerd against Amazon's real chain.
+
+Skill files: `alexa/skill.json` (manifest, endpoint `https://hooks.bookchaowalit.com/alexa`, certificate type
+"Trusted") and `alexa/interaction-model.en-US.json` (invocation "solo empire agency", the slot values are the
+offer ids). `tests/alexa.test.ts` keeps the slot values in step with the offers.
+
+Owner setup (once):
+1. Sign in at https://developer.amazon.com/alexa/console/ask with an Amazon account (creating the developer
+   account is free). Create a skill: "Solo Empire Agency", Custom model, English (US), "Provision your own"
+   backend.
+2. In the JSON Editor, paste `alexa/interaction-model.en-US.json`. Save, then Build.
+3. Under Endpoint, choose HTTPS and enter `https://hooks.bookchaowalit.com/alexa`. For the certificate, pick
+   "My development endpoint has a certificate from a trusted certificate authority".
+4. Copy the Skill ID (`amzn1.ask.skill....`) and store it in Infisical dev `/alexa` as `ALEXA_SKILL_ID`. Then:
+   `infisical run --env dev --path /alexa -- sh -c 'printf %s "$ALEXA_SKILL_ID" | npx wrangler secret put ALEXA_SKILL_ID'`
+   (run it with `/cloudflare` credentials too).
+5. Test in the console's Test tab ("Development"), then submit for certification to publish.
+
+Known gaps:
+- English only.
+- Card links are plain text, so the customer copies or taps them in the Alexa app.
+- No account linking, so the bot cannot match a speaker user to a LINE chat.

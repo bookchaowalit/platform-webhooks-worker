@@ -6,6 +6,7 @@ import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { lineEventKey, respond, verifyLineSignature, type LineBucket, type LineEvent } from './line.js';
 import { handleUpdate, updateKey, verifyTelegramSecret, type TelegramEnv, type TgUpdate } from './telegram.js';
+import { handleAlexaBody } from './alexa.js';
 
 export interface R2BucketLike {
   put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
@@ -33,6 +34,7 @@ export interface Env {
   TELEGRAM_SALES_BOT_TOKEN?: string;
   TELEGRAM_SALES_WEBHOOK_SECRET?: string;
   TELEGRAM_OWNER_CHAT_ID?: string;
+  ALEXA_SKILL_ID?: string;
 }
 
 export interface ExecutionContextLike {
@@ -365,6 +367,12 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
   if (pathname === '/line') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     return handleLine(request, env, ctx);
+  }
+  if (pathname === '/alexa') {
+    if (request.method !== 'POST') return reject(405, 'method_not_allowed');
+    const bytes = await readCappedBytes(request);
+    if (!bytes) return reject(413, 'payload_too_large');
+    return handleAlexaBody(request.headers, bytes, env);
   }
   return reject(404, 'not_found');
 }

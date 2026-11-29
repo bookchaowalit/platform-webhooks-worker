@@ -1,0 +1,51 @@
+{
+  "manifest": {
+    "manifestVersion": "1.0",
+    "publishingInformation": {
+      "locales": {
+        "en-US": {
+          "name": "Solo Empire Agency",
+          "summary": "Hear Solo Empire Group's packages and prices, and get the quote or payment link in your Alexa app.",
+          "description": "Solo Empire Group builds LINE chatbots, booking systems, business websites, sales dashboards and business automation, and writes SEO reports from Search Console data. Ask for the list of offers or the price of one; the skill reads the starting price and puts the LINE quote link or the secure Stripe payment link in your Alexa app. Nothing is charged by voice.",
+          "examplePhrases": [
+            "Alexa, open solo empire agency",
+            "Alexa, ask solo empire agency what do you offer",
+            "Alexa, ask solo empire agency how much is the business website"
+          ],
+          "keywords": [
+            "agency",
+            "chatbot",
+            "website",
+            "seo",
+            "automation"
+          ]
+        }
+      },
+      "isAvailableWorldwide": true,
+      "testingInstructions": "Say 'list offers', then 'how much is the line chatbot'. The card in the Alexa app carries the LINE link and the Stripe link.",
+      "category": "BUSINESS_AND_FINANCE",
+      "distributionCountries": []
+    },
+    "privacyAndCompliance": {
+      "allowsPurchases": false,
+      "usesPersonalInfo": false,
+      "isChildDirected": false,
+      "isExportCompliant": true,
+      "containsAds": false,
+      "locales": {
+        "en-US": {
+          "privacyPolicyUrl": "https://bookchaowalit.com/privacy",
+          "termsOfUseUrl": "https://agency.bookchaowalit.com/terms/"
+        }
+      }
+    },
+    "apis": {
+      "custom": {
+        "endpoint": {
+          "uri": "https://hooks.bookchaowalit.com/alexa",
+          "sslCertificateType": "Trusted"
+        }
+      }
+    }
+  }
+}
