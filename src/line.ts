@@ -2,8 +2,9 @@
 // A customer who adds the OA, taps the rich menu or types a price word gets the same offers and
 // live Stripe Payment Links as agency.bookchaowalit.com/pricing (read from /offers.json, so LINE
 // never drifts from the web). Paying happens on Stripe; the existing stripe-relay then sends the
-// owner's 💰 ping and feeds revenue. Each link carries client_reference_id=line_<userId> so a
-// checkout session can be traced back to the LINE chat it came from.
+// owner's 💰 ping and feeds revenue. Each link carries client_reference_id=line_<ref>, a random
+// reference mapped to the LINE user in R2 (control/line/refs/<ref>), so a checkout session can be
+// traced back to its chat without putting the LINE user id in a link that may be shared.
 
 export const LINE_REPLY_URL = 'https://api.line.me/v2/bot/message/reply';
 export const DEFAULT_OFFERS_URL = 'https://agency.bookchaowalit.com/offers.json';
@@ -81,12 +82,13 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export async function computeLineSignature(secret: string, rawBody: string): Promise<string> {
+export async function computeLineSignature(secret: string, rawBody: string | Uint8Array): Promise<string> {
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return toBase64(await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody)));
+  const data = typeof rawBody === 'string' ? encoder.encode(rawBody) : new Uint8Array(rawBody);
+  return toBase64(await crypto.subtle.sign('HMAC', key, data));
 }
 
-export async function verifyLineSignature(header: string | null, rawBody: string, secret: string): Promise<boolean> {
+export async function verifyLineSignature(header: string | null, rawBody: string | Uint8Array, secret: string): Promise<boolean> {
   if (!header) return false;
   return timingSafeEqual(header.trim(), await computeLineSignature(secret, rawBody));
 }
@@ -114,19 +116,25 @@ const thb = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 export const formatThb = (n: number) => `฿${thb.format(n)}`;
 
 /** Stripe Payment Links accept client_reference_id (letters, digits, - and _ only, ≤200 chars). */
-export function withReference(url: string, userId: string | undefined): string {
-  if (!userId || !/^U[0-9a-f]{32}$/.test(userId)) return url;
+export function withReference(url: string, ref: string | undefined): string {
+  if (!ref || !/^[0-9a-f]{32}$/.test(ref)) return url;
   const u = new URL(url);
-  u.searchParams.set('client_reference_id', `line_${userId}`);
+  u.searchParams.set('client_reference_id', `line_${ref}`);
   return u.toString();
 }
+
+export function newReference(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export const refKey = (ref: string) => `control/line/refs/${ref}`;
 
 const text = (t: string, size = 'sm', extra: Record<string, unknown> = {}) =>
   ({ type: 'text', text: t, size, wrap: true, ...extra });
 const button = (label: string, uri: string, style: 'primary' | 'link' = 'primary') =>
   ({ type: 'button', style, height: 'sm', action: { type: 'uri', label, uri } });
 
-function buildBubble(o: BuildOffer, userId: string | undefined, pricing: string) {
+function buildBubble(o: BuildOffer, ref: string | undefined, pricing: string) {
   return {
     type: 'bubble',
     size: 'kilo',
@@ -142,14 +150,14 @@ function buildBubble(o: BuildOffer, userId: string | undefined, pricing: string)
     footer: {
       type: 'box', layout: 'vertical', spacing: 'sm',
       contents: [
-        button(`จ่ายมัดจำ ${formatThb(o.depositThb)}`, withReference(o.depositUrl, userId)),
+        button(`จ่ายมัดจำ ${formatThb(o.depositThb)}`, withReference(o.depositUrl, ref)),
         button('ดูรายละเอียดและเงื่อนไข', pricing, 'link'),
       ],
     },
   };
 }
 
-function seoBubble(plans: SeoPlan[], userId: string | undefined, pricing: string) {
+function seoBubble(plans: SeoPlan[], ref: string | undefined, pricing: string) {
   return {
     type: 'bubble',
     size: 'kilo',
@@ -163,19 +171,25 @@ function seoBubble(plans: SeoPlan[], userId: string | undefined, pricing: string
     footer: {
       type: 'box', layout: 'vertical', spacing: 'sm',
       contents: [
-        ...plans.map((p) => button(`${p.name} ${formatThb(p.thb)}`.slice(0, 40), withReference(p.thbUrl, userId))),
+        ...plans.map((p) => button(`${p.name} ${formatThb(p.thb)}`.slice(0, 40), withReference(p.thbUrl, ref))),
         button('ดูรายละเอียดและเงื่อนไข', pricing, 'link'),
       ],
     },
   };
 }
 
-export function offersMessages(doc: OffersDoc, userId: string | undefined) {
-  const pricing = doc.pricing_url ?? PRICING_URL;
+/** LINE limits a carousel to 12 bubbles and 50 KB; above that the bot sends the plain /pricing link. */
+export const MAX_CAROUSEL_BYTES = 45_000;
+
+export function offersMessages(doc: OffersDoc, ref: string | undefined) {
+  // The details button always points at our own /pricing, never at a URL taken from the feed.
+  const pricing = PRICING_URL;
   const bubbles = [
-    ...doc.build_offers.map((o) => buildBubble(o, userId, pricing)),
-    ...(doc.seo_plans.length ? [seoBubble(doc.seo_plans, userId, pricing)] : []),
-  ].slice(0, 12); // LINE carousel limit
+    ...doc.build_offers.map((o) => buildBubble(o, ref, pricing)),
+    ...(doc.seo_plans.length ? [seoBubble(doc.seo_plans, ref, pricing)] : []),
+  ];
+  if (bubbles.length === 0 || bubbles.length > 12
+      || encoder.encode(JSON.stringify(bubbles)).byteLength > MAX_CAROUSEL_BYTES) return fallbackOffersMessages();
   return [
     { type: 'text', text: 'แพ็กเกจและราคาครับ 👇 กดจ่ายมัดจำได้เลย (บัตร / PromptPay) หรือพิมพ์คำถามทิ้งไว้ ทีมงานจะตอบในแชตนี้ภายใน 2 วันทำการ' },
     { type: 'flex', altText: 'แพ็กเกจและราคา', contents: { type: 'carousel', contents: bubbles } },
@@ -196,11 +210,19 @@ export function ackMessages() {
 
 // --- I/O ---------------------------------------------------------------------------------------
 
+const STRIPE_LINK = /^https:\/\/buy\.stripe\.com\/[A-Za-z0-9]+$/;
+const shortText = (v: unknown, max: number) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+const amount = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v > 0 && v < 10_000_000;
+
 export function isOffersDoc(v: unknown): v is OffersDoc {
   const d = v as OffersDoc;
-  return !!d && d.version === 1 && Array.isArray(d.build_offers) && Array.isArray(d.seo_plans)
-    && d.build_offers.every((o) => typeof o?.depositUrl === 'string' && o.depositUrl.startsWith('https://buy.stripe.com/'))
-    && d.seo_plans.every((p) => typeof p?.thbUrl === 'string' && p.thbUrl.startsWith('https://buy.stripe.com/'));
+  if (!d || d.version !== 1 || !Array.isArray(d.build_offers) || !Array.isArray(d.seo_plans)) return false;
+  if (d.build_offers.length === 0 || d.build_offers.length + (d.seo_plans.length ? 1 : 0) > 12) return false;
+  return d.build_offers.every((o) => !!o && shortText(o.thaiName, 80) && shortText(o.summary, 300)
+      && amount(o.fromThb) && amount(o.toThb) && amount(o.depositThb) && amount(o.maintenanceThb)
+      && STRIPE_LINK.test(String(o.depositUrl)))
+    && d.seo_plans.every((p) => !!p && shortText(p.name, 30) && amount(p.thb) && typeof p.monthly === 'boolean'
+      && STRIPE_LINK.test(String(p.thbUrl)));
 }
 
 export async function loadOffers(env: LineEnv, fetcher: typeof fetch = fetch): Promise<OffersDoc | null> {
@@ -254,7 +276,18 @@ export async function respond(event: LineEvent, env: LineEnv, fetcher: typeof fe
   const userId = event.source?.userId;
   if (intent === 'offers') {
     const doc = await loadOffers(env, fetcher);
-    await reply(env, event.replyToken, doc ? offersMessages(doc, userId) : fallbackOffersMessages(), fetcher);
+    let ref: string | undefined;
+    if (doc && userId) {
+      const candidate = newReference();
+      try {
+        await env.HOOKS_BUCKET.put(refKey(candidate), JSON.stringify({ line_user_id: userId, created_at: new Date(nowMs).toISOString() }),
+          { httpMetadata: { contentType: 'application/json' } });
+        ref = candidate;
+      } catch {
+        ref = undefined; // links still work, just without the chat reference
+      }
+    }
+    await reply(env, event.replyToken, doc ? offersMessages(doc, ref) : fallbackOffersMessages(), fetcher);
     return;
   }
   if (!(await shouldAck(env, userId, nowMs))) return;

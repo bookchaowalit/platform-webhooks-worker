@@ -59,28 +59,37 @@ test('intent: follow, price words and the offers postback show offers; groups ar
   assert.equal(intentOf({ type: 'unfollow', source: { type: 'user', userId: USER } }), 'ignore');
 });
 
-test('payment links carry client_reference_id=line_<userId> only for a well-formed user id', () => {
-  assert.equal(withReference('https://buy.stripe.com/dep1', USER), `https://buy.stripe.com/dep1?client_reference_id=line_${USER}`);
-  assert.equal(withReference('https://buy.stripe.com/dep1', 'bad id'), 'https://buy.stripe.com/dep1');
+const REF = 'b'.repeat(32);
+
+test('payment links carry client_reference_id=line_<ref> only for a well-formed random ref, never the user id', () => {
+  assert.equal(withReference('https://buy.stripe.com/dep1', REF), `https://buy.stripe.com/dep1?client_reference_id=line_${REF}`);
+  assert.equal(withReference('https://buy.stripe.com/dep1', USER), 'https://buy.stripe.com/dep1');
   assert.equal(withReference('https://buy.stripe.com/dep1', undefined), 'https://buy.stripe.com/dep1');
 });
 
 test('offers carousel shows the web prices and links, button labels within LINE limits', () => {
-  const [intro, flex] = offersMessages(doc, USER) as unknown as [{ text: string }, { contents: { contents: unknown[] } }];
+  const [intro, flex] = offersMessages(doc, REF) as unknown as [{ text: string }, { contents: { contents: unknown[] } }];
   assert.match(intro.text, /PromptPay/);
   const json = JSON.stringify(flex);
   assert.match(json, /฿20,000/);
   assert.match(json, /฿50,000/);
   assert.match(json, /จ่ายมัดจำ ฿10,000/);
-  assert.ok(json.includes(`https://buy.stripe.com/dep1?client_reference_id=line_${USER}`));
-  assert.ok(json.includes(`https://buy.stripe.com/seo1?client_reference_id=line_${USER}`));
+  assert.ok(json.includes(`https://buy.stripe.com/dep1?client_reference_id=line_${REF}`));
+  assert.ok(json.includes(`https://buy.stripe.com/seo1?client_reference_id=line_${REF}`));
+  assert.ok(!json.includes(USER));
   assert.equal(flex.contents.contents.length, 2);
   for (const m of json.matchAll(/"label":"([^"]*)"/g)) assert.ok([...m[1]].length <= 40, m[1]);
 });
 
-test('respond: a price question replies with the carousel through the reply API', async () => {
+test('details button ignores a pricing_url from the feed', () => {
+  const json = JSON.stringify(offersMessages({ ...doc, pricing_url: 'https://evil.example/' }, REF));
+  assert.ok(!json.includes('evil.example'));
+  assert.ok(json.includes('https://agency.bookchaowalit.com/pricing/'));
+});
+
+test('respond: a price question replies with the carousel and maps a random ref to the user', async () => {
   const { fetcher, calls } = fakeFetch();
-  const { bucket } = makeBucket();
+  const { bucket, puts } = makeBucket();
   await respond(textEvent('ราคาเท่าไหร่'), { HOOKS_BUCKET: bucket, LINE_CHANNEL_SECRET: channelKey, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
   const replyCall = calls.find((c) => c.url === LINE_REPLY_URL);
   assert.ok(replyCall);
@@ -88,10 +97,23 @@ test('respond: a price question replies with the carousel through the reply API'
   const body = JSON.parse(String(replyCall.init?.body));
   assert.equal(body.replyToken, 'rt-1');
   assert.equal(body.messages[1].type, 'flex');
+  assert.equal(puts.length, 1);
+  const ref = puts[0].replace('control/line/refs/', '');
+  assert.match(ref, /^[0-9a-f]{32}$/);
+  assert.ok(String(replyCall.init?.body).includes(`client_reference_id=line_${ref}`));
+  assert.ok(!String(replyCall.init?.body).includes(USER));
 });
 
 test('respond: offers file down or malformed → plain text link to /pricing', async () => {
-  for (const offers of [null, { version: 1, build_offers: [{ depositUrl: 'https://evil.example/x' }], seo_plans: [] }]) {
+  const bad = [
+    null,
+    { version: 1, build_offers: [{ ...doc.build_offers[0], depositUrl: 'https://evil.example/x' }], seo_plans: [] },
+    { version: 1, build_offers: [], seo_plans: [] },
+    { version: 1, build_offers: [{ ...doc.build_offers[0], thaiName: '' }], seo_plans: [] },
+    { version: 1, build_offers: [{ ...doc.build_offers[0], fromThb: '20000' }], seo_plans: [] },
+    { version: 1, build_offers: Array(12).fill(doc.build_offers[0]), seo_plans: doc.seo_plans },
+  ];
+  for (const offers of bad) {
     const { fetcher, calls } = fakeFetch(offers);
     await respond(textEvent('ราคา'), { HOOKS_BUCKET: makeBucket().bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
     const body = JSON.parse(String(calls.find((c) => c.url === LINE_REPLY_URL)?.init?.body));
@@ -145,15 +167,18 @@ function linePost(body: string, signature?: string) {
   return new Request('https://hooks.example.com/line', { method: 'POST', headers, body });
 }
 
-test('/line: valid signature stores the raw body in bronze/line and schedules a reply', async () => {
-  const body = JSON.stringify({ destination: 'Uxx', events: [{ ...textEvent('ราคา'), webhookEventId: '01HXYZ', timestamp: Date.UTC(2026, 10, 29) }] });
+test('/line: valid signature stores the one-to-one events in bronze/line, drops group traffic, schedules a reply', async () => {
+  const direct = { ...textEvent('ราคา'), webhookEventId: '01HXYZ', timestamp: Date.UTC(2026, 10, 29) };
+  const group = { ...textEvent('ข้อความในกลุ่ม'), source: { type: 'group', groupId: 'Cxx' } };
+  const body = JSON.stringify({ destination: 'Uxx', events: [direct, group] });
   const { env, puts } = lineEnv();
   const pending: Promise<unknown>[] = [];
   const res = await handleRequest(linePost(body, await computeLineSignature(channelKey, body)), env, { waitUntil: (p) => { pending.push(p); } });
   assert.equal(res.status, 200);
   assert.equal(puts.length, 1);
   assert.equal(puts[0].key, 'bronze/line/2026/11/29/01HXYZ.json');
-  assert.equal(puts[0].value, body);
+  assert.deepEqual(JSON.parse(puts[0].value), { events: [direct] });
+  assert.ok(!puts[0].value.includes('ข้อความในกลุ่ม'));
   assert.equal(pending.length, 1);
 });
 
@@ -165,6 +190,14 @@ test('/line: bad or missing signature → 400, nothing stored', async () => {
     assert.equal(res.status, 400);
     assert.equal(puts.length, 0);
   }
+});
+
+test('/line: group-only webhook → 200 without a write', async () => {
+  const body = JSON.stringify({ events: [{ ...textEvent('x'), source: { type: 'group' } }] });
+  const { env, puts } = lineEnv();
+  const res = await handleRequest(linePost(body, await computeLineSignature(channelKey, body)), env, { waitUntil() {} });
+  assert.equal(res.status, 200);
+  assert.equal(puts.length, 0);
 });
 
 test('/line: console verify (no events) → 200 without a write; unconfigured → 503; GET → 405', async () => {

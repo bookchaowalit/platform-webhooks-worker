@@ -99,17 +99,26 @@ set as `STRIPE_RELAY_*` repo secrets. Tests: `cd relay && uv run pytest`.
   `https://agency.bookchaowalit.com/offers.json` (built from agency-main-web `lib/offers.ts`, edge
   cache 5 min), so LINE shows exactly what `/pricing` shows. If that file is down or malformed the
   bot sends a plain link to `/pricing` instead.
-- Each link gets `client_reference_id=line_<userId>`, so a Stripe checkout session can be traced back to
-  the LINE chat. Payment then follows the normal path (stripe-relay → Telegram 💰 → revenue).
+- Each link gets `client_reference_id=line_<ref>`: a random 32-hex reference stored at
+  `control/line/refs/<ref>` with the LINE user id, so a Stripe checkout session can be traced back to the
+  chat without the user id appearing in a link that may be forwarded. Payment then follows the normal
+  path (stripe-relay → Telegram 💰 → revenue). The details button always points at our own `/pricing`.
 - Other text gets one "we'll answer within 2 business days" reply per customer per day (marker
   `control/line/acked/<userId>` in R2); the owner answers in the LINE OA chat. Groups and rooms are ignored.
-- Every signed webhook body is stored raw at `bronze/line/YYYY/MM/DD/<webhookEventId>.json`.
+- The one-to-one events of every signed webhook are stored at `bronze/line/YYYY/MM/DD/<webhookEventId>.json`
+  (group and room events are dropped, never stored). The signature is checked on the raw bytes.
 - Secrets (Wrangler): `LINE_CHANNEL_SECRET` (signature check) and `LINE_CHANNEL_ACCESS_TOKEN` (reply API).
   Without both the route answers 503 `not_configured`. Optional var `LINE_OFFERS_URL`.
 
-Known gaps: no confirmation message is pushed to the customer after payment yet; raw chat text in
-`bronze/line/` has no retention rule yet; no rich-menu image in code (set the menu in LINE OA Manager
-with the action "postback: offers" or the text "ดูราคา").
+Known gaps (Codex review 2026-11-29):
+- no confirmation message is pushed to the customer after payment yet;
+- chat text in `bronze/line/` and `control/line/refs/` has no retention rule yet, and an `unsend` event
+  does not delete the stored copy;
+- a failed reply (LINE 429/5xx/timeout) is logged only: the webhook already answered 200, and a reply
+  token cannot be retried later;
+- two messages from one customer at the same moment can both get the once-a-day acknowledgement;
+- no rich-menu image in code (set the menu in LINE OA Manager with the action "postback: offers" or the
+  text "ดูราคา").
 
 ## Owner deploy steps
 

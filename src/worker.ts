@@ -243,25 +243,31 @@ async function handleStripe(request: Request, env: Env, ctx: ExecutionContextLik
 // LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
 async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
   if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN) return reject(503, 'not_configured');
-  const rawBody = await readLimitedBody(request);
-  if (rawBody === null) return reject(413, 'payload_too_large');
-  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), rawBody, env.LINE_CHANNEL_SECRET))) {
+  const declared = Number(request.headers.get('content-length') ?? '0');
+  if (declared > MAX_BODY_BYTES) return reject(413, 'payload_too_large');
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (bytes.byteLength > MAX_BODY_BYTES) return reject(413, 'payload_too_large');
+  // The signature covers the exact bytes LINE sent, so check it before decoding.
+  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), bytes, env.LINE_CHANNEL_SECRET))) {
     return reject(400, 'invalid_signature');
   }
   let events: LineEvent[];
   try {
-    const parsed = JSON.parse(rawBody) as { events?: unknown };
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { events?: unknown };
     if (!Array.isArray(parsed?.events)) return reject(400, 'invalid_payload');
     events = parsed.events as LineEvent[];
   } catch {
     return reject(400, 'invalid_payload');
   }
+  // Only one-to-one chats with the OA are kept or answered; group and room traffic is dropped unstored.
   // The console's "Verify" button sends no events: answer 200 and store nothing.
-  if (events.length === 0) return json({ received: true });
-  await env.HOOKS_BUCKET.put(await lineObjectKey(events, rawBody, nowMs), rawBody, {
+  const direct = events.filter((e) => e?.source?.type === 'user');
+  if (direct.length === 0) return json({ received: true });
+  const stored = JSON.stringify({ events: direct });
+  await env.HOOKS_BUCKET.put(await lineObjectKey(direct, stored, nowMs), stored, {
     httpMetadata: { contentType: 'application/json' },
   });
-  for (const event of events) ctx.waitUntil(respond(event, env));
+  for (const event of direct) ctx.waitUntil(respond(event, env));
   return json({ received: true });
 }
 
