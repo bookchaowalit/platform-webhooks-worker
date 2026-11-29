@@ -56,8 +56,9 @@ function env(bucket = memBucket().bucket): TelegramEnv {
   return { TELEGRAM_BUCKET: bucket, TELEGRAM_SALES_BOT_TOKEN: botValue, TELEGRAM_OWNER_CHAT_ID: OWNER };
 }
 
+let nextUpdate = 1;
 const textUpdate = (text: string, chatId = CUSTOMER, extra: Record<string, unknown> = {}): TgUpdate => ({
-  update_id: 1, message: { message_id: 7, date: 1_795_900_000, chat: { id: chatId, type: 'private' }, from: { id: chatId, first_name: 'ลูกค้า' }, text, ...extra },
+  update_id: nextUpdate++, message: { message_id: 7, date: 1_795_900_000, chat: { id: chatId, type: 'private' }, from: { id: chatId, first_name: 'ลูกค้า' }, text, ...extra },
 });
 
 test('offers message: quote button first, deposit link carries a random ref, SEO says card-only for monthly', () => {
@@ -102,8 +103,8 @@ test('quote button: quote reply, quiet window, owner notified; later text only r
   const { fetcher, calls } = fakeFetch();
   await handleUpdate({ update_id: 2, callback_query: { id: 'cb1', from: { id: CUSTOMER }, data: 'quote:line-chatbot-sme-v1', message: { chat: { id: CUSTOMER, type: 'private' } } } }, env(b.bucket), fetcher);
   assert.deepEqual(calls.map((c) => c.method), ['answerCallbackQuery', 'sendMessage', 'sendMessage']);
-  assert.match(String(calls[1].body.text), /รับเรื่องขอใบเสนอราคา \(แชตบอท LINE OA\)/);
-  assert.equal(calls[2].body.chat_id, OWNER);
+  assert.equal(calls[1].body.chat_id, OWNER);
+  assert.match(String(calls[2].body.text), /รับเรื่องขอใบเสนอราคา \(แชตบอท LINE OA\)/);
   assert.ok(b.store.has(`control/telegram/quoting/${CUSTOMER}`));
   const later = fakeFetch();
   await handleUpdate(textUpdate('ร้านขายเสื้อ อยากให้ลูกค้าสั่งผ่านแชต'), env(b.bucket), later.fetcher);
@@ -121,6 +122,52 @@ test('owner reply to a relayed message reaches the customer; a stray owner messa
   await handleUpdate(textUpdate('hello', Number(OWNER)), env(b.bucket), stray.fetcher);
   assert.equal(stray.calls.length, 1);
   assert.match(String(stray.calls[0].body.text), /Reply/);
+});
+
+test('quiet window: a typed price word goes to the owner, not the catalog; /prices still works', async () => {
+  const b = memBucket([`control/telegram/quoting/${CUSTOMER}`]);
+  const typed = fakeFetch();
+  await handleUpdate(textUpdate('ราคา'), env(b.bucket), typed.fetcher);
+  assert.deepEqual(typed.calls.map((c) => c.body.chat_id), [OWNER]);
+  const cmd = fakeFetch();
+  await handleUpdate(textUpdate('/prices'), env(b.bucket), cmd.fetcher);
+  assert.match(String(cmd.calls[0].body.text), /แพ็กเกจและราคา/);
+});
+
+test('a long customer message reaches the owner in parts under the Telegram limit, each reply-able', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate(textUpdate('ก'.repeat(8000)), env(b.bucket), fetcher);
+  const toOwner = calls.filter((c) => c.body.chat_id === OWNER);
+  assert.equal(toOwner.length, 3);
+  for (const c of toOwner) assert.ok([...String(c.body.text)].length <= 4096);
+  assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
+  assert.equal(b.store.get(relayKey(102)), String(CUSTOMER));
+});
+
+test('owner unreachable → the customer is told to email instead of getting the ack', async () => {
+  const b = memBucket();
+  const calls: Call[] = [];
+  const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push({ method: String(url).split('/').pop() as string, body });
+    return body.chat_id === OWNER ? Response.json({ ok: false, description: 'Forbidden: bot was blocked' }, { status: 403 }) : Response.json({ ok: true, result: { message_id: 1 } });
+  }) as typeof fetch;
+  await handleUpdate(textUpdate('สนใจทำเว็บ'), env(b.bucket), fetcher);
+  assert.equal(calls.length, 2);
+  assert.match(String(calls[1].body.text), /bookchaowalit\.work@gmail\.com/);
+  assert.ok(!b.store.has(`control/telegram/acked/${CUSTOMER}`));
+});
+
+test('a re-sent update_id is handled once', async () => {
+  const b = memBucket();
+  const u = textUpdate('สวัสดี');
+  const first = fakeFetch();
+  await handleUpdate(u, env(b.bucket), first.fetcher);
+  const again = fakeFetch();
+  await handleUpdate(u, env(b.bucket), again.fetcher);
+  assert.ok(first.calls.length > 0);
+  assert.equal(again.calls.length, 0);
 });
 
 test('group messages are ignored', async () => {
@@ -161,7 +208,7 @@ test('/telegram: right secret stores the private update in the Telegram bucket a
   } finally {
     globalThis.fetch = real;
   }
-  assert.ok(store.has(`bronze/telegram/${new Date(1_795_900_000_000).toISOString().slice(0, 10).replaceAll('-', '/')}/1.json`));
+  assert.ok([...store.keys()].some((k) => k.startsWith('bronze/telegram/')));
   assert.deepEqual(hookPuts, []);
 });
 
@@ -178,5 +225,6 @@ test('/telegram: wrong or missing secret → 401; group update → 200 unstored;
   assert.equal((await handleRequest(post(group, hookSecret), e, { waitUntil() {} })).status, 200);
   assert.equal(store.size, 0);
   assert.equal((await handleRequest(post(body, hookSecret), routeEnv({ TELEGRAM_BUCKET: undefined }).env, { waitUntil() {} })).status, 503);
+  assert.equal((await handleRequest(post(body, hookSecret), routeEnv({ TELEGRAM_OWNER_CHAT_ID: undefined }).env, { waitUntil() {} })).status, 503);
   assert.equal((await handleRequest(new Request('https://hooks.example.com/telegram'), e, { waitUntil() {} })).status, 405);
 });

@@ -171,17 +171,41 @@ async function sendOffers(env: TelegramEnv, chatId: number, fetcher: typeof fetc
   await tgCall(env, 'sendMessage', offersMessage(chatId, doc, ref), fetcher);
 }
 
-/** Forward a customer's message to the owner and remember where a reply should go. */
-async function relayToOwner(env: TelegramEnv, msg: TgMessage, note: string, fetcher: typeof fetch): Promise<void> {
-  if (!env.TELEGRAM_OWNER_CHAT_ID) return;
-  const body = msg.text ?? msg.caption ?? '(ไฟล์/สติกเกอร์ ดูในแชตไม่ได้ ขอให้ลูกค้าพิมพ์แทน)';
-  const sent = await tgCall(env, 'sendMessage', {
-    chat_id: env.TELEGRAM_OWNER_CHAT_ID,
-    text: `💬 ${note}${customerLabel(msg.from, msg.chat.id)}\n\n${body}\n\n↩️ ตอบกลับข้อความนี้ (Reply) เพื่อส่งถึงลูกค้า`,
-  }, fetcher);
-  const id = sent.result?.message_id;
-  if (sent.ok && typeof id === 'number') await mark(env, relayKey(id), String(msg.chat.id));
+/** Telegram caps a message at 4,096 characters; leave room for the header and the Reply hint. */
+export const RELAY_CHUNK = 3_500;
+
+export function chunks(text: string, size = RELAY_CHUNK): string[] {
+  const chars = [...text];
+  const out: string[] = [];
+  for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join(''));
+  return out.length ? out : [''];
 }
+
+/** Forward a customer's message to the owner (split if long) and remember where replies should go. */
+async function relayToOwner(env: TelegramEnv, msg: TgMessage, note: string, fetcher: typeof fetch): Promise<boolean> {
+  if (!env.TELEGRAM_OWNER_CHAT_ID) return false;
+  const body = msg.text ?? msg.caption ?? '(ไฟล์/สติกเกอร์ ดูในแชตไม่ได้ ขอให้ลูกค้าพิมพ์แทน)';
+  const parts = chunks(body);
+  let delivered = true;
+  for (const [i, part] of parts.entries()) {
+    const page = parts.length > 1 ? ` [${i + 1}/${parts.length}]` : '';
+    const sent = await tgCall(env, 'sendMessage', {
+      chat_id: env.TELEGRAM_OWNER_CHAT_ID,
+      text: `💬 ${note}${customerLabel(msg.from, msg.chat.id)}${page}\n\n${part}\n\n↩️ ตอบกลับข้อความนี้ (Reply) เพื่อส่งถึงลูกค้า`,
+    }, fetcher);
+    const id = sent.result?.message_id;
+    if (sent.ok && typeof id === 'number') await mark(env, relayKey(id), String(msg.chat.id));
+    else delivered = false;
+  }
+  return delivered;
+}
+
+/** Shown when the owner could not be reached, so the customer is never told someone will answer. */
+export const unreachableMessage = (chatId: number): Outgoing => ({
+  chat_id: chatId,
+  text: 'ขออภัยครับ ตอนนี้ระบบส่งต่อข้อความขัดข้อง กรุณาติดต่อทางอีเมล bookchaowalit.work@gmail.com หรือดูแพ็กเกจได้ที่ https://agency.bookchaowalit.com/pricing/',
+  disable_web_page_preview: true,
+});
 
 /** The owner replied to a relayed message: send the text back to that customer. */
 async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof fetch): Promise<void> {
@@ -200,7 +224,19 @@ async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof
   await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: sent.ok ? '✅ ส่งถึงลูกค้าแล้ว' : '❌ ส่งไม่สำเร็จ (ลูกค้าอาจบล็อกบอท)' }, fetcher);
 }
 
+const updateMarker = (id: number) => `control/telegram/updates/${id}`;
+
+/** Telegram re-sends an update it did not get a 200 for: handle each update_id once. */
 export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: typeof fetch = fetch, nowMs = Date.now()): Promise<void> {
+  if (env.TELEGRAM_BUCKET?.head) {
+    const seen = await env.TELEGRAM_BUCKET.head(updateMarker(update.update_id)).catch(() => null);
+    if (seen) return;
+    await mark(env, updateMarker(update.update_id));
+  }
+  return handleOnce(update, env, fetcher, nowMs);
+}
+
+async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fetch, nowMs: number): Promise<void> {
   const cb = update.callback_query;
   if (cb) {
     if (cb.message?.chat.type !== 'private') return;
@@ -211,9 +247,13 @@ export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: 
       const offerId = cb.data.slice('quote:'.length);
       const doc = await loadOffers({ LINE_OFFERS_URL: env.LINE_OFFERS_URL }, fetcher);
       const name = doc?.build_offers.find((o) => o.id === offerId)?.thaiName;
+      const relayed = await relayToOwner(env, { message_id: 0, chat: cb.message.chat, from: cb.from, text: `${QUOTE_PREFIX}: ${name ?? offerId}` }, '📝 ขอใบเสนอราคา · ', fetcher);
+      if (!relayed) {
+        await tgCall(env, 'sendMessage', unreachableMessage(chatId), fetcher);
+        return;
+      }
       const sent = await tgCall(env, 'sendMessage', quoteMessage(chatId, name), fetcher);
       if (sent.ok) await mark(env, quotingKey(chatId));
-      await relayToOwner(env, { message_id: 0, chat: cb.message.chat, from: cb.from, text: `${QUOTE_PREFIX}: ${name ?? offerId}` }, '📝 ขอใบเสนอราคา · ', fetcher);
     }
     return;
   }
@@ -232,17 +272,25 @@ export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: 
     await tgCall(env, 'sendMessage', { chat_id: chatId, text: welcomeText }, fetcher);
     return sendOffers(env, chatId, fetcher, nowMs);
   }
-  if (text === '/prices' || text === '/pricing' || isCatalogCommand(text)) return sendOffers(env, chatId, fetcher, nowMs);
+  // While a quote is being discussed every typed message, price words included, goes to the owner
+  // (same rule as LINE); /prices and the button still show the catalog.
+  const quoting = await within(env, quotingKey(chatId), QUOTING_SECONDS, nowMs);
+  if (text === '/prices' || text === '/pricing' || (!quoting && isCatalogCommand(text))) return sendOffers(env, chatId, fetcher, nowMs);
 
   // Free text (or a photo, file …): always to the owner; the customer gets at most one ack a day and
-  // none while a quote is being discussed.
-  if (text.startsWith(QUOTE_PREFIX)) {
+  // none while a quote is being discussed. If the owner cannot be reached, say so instead.
+  const isQuote = text.startsWith(QUOTE_PREFIX);
+  const relayed = await relayToOwner(env, msg, isQuote ? '📝 ขอใบเสนอราคา · ' : '', fetcher);
+  if (!relayed) {
+    await tgCall(env, 'sendMessage', unreachableMessage(chatId), fetcher);
+    return;
+  }
+  if (isQuote) {
     const sent = await tgCall(env, 'sendMessage', quoteMessage(chatId, undefined), fetcher);
     if (sent.ok) await mark(env, quotingKey(chatId));
-    return relayToOwner(env, msg, '📝 ขอใบเสนอราคา · ', fetcher);
+    return;
   }
-  await relayToOwner(env, msg, '', fetcher);
-  if (await within(env, quotingKey(chatId), QUOTING_SECONDS, nowMs)) return;
+  if (quoting) return;
   if (await within(env, ackKey(chatId), ACK_EVERY_SECONDS, nowMs)) return;
   const sent = await tgCall(env, 'sendMessage', ackMessage(chatId), fetcher);
   if (sent.ok) await mark(env, ackKey(chatId));

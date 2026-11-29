@@ -143,12 +143,16 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
 - Telegram has no admin inbox, so the bot relays: every customer message (and quote request) is sent to
   `TELEGRAM_OWNER_CHAT_ID` with the customer's name; the owner presses Reply on that message and the text goes
   back to the customer (`control/telegram/relay/<owner message id>` → customer chat id).
-- The customer gets one acknowledgement a day, none during the 7-day window after a quote request.
+- The customer gets one acknowledgement a day, none during the 7-day window after a quote request (in that
+  window a typed price word also goes to the owner; `/prices` and the button still show the catalog).
+- Long customer messages reach the owner in parts under Telegram's 4,096-character cap, each reply-able. If the
+  owner cannot be reached (no `/start`, bot blocked), the customer is told to email instead of being promised
+  an answer. Each `update_id` is handled once (`control/telegram/updates/<id>`), so a re-sent update sends nothing twice.
 - Only private chats are handled and stored (`bronze/telegram/YYYY/MM/DD/<update_id>.json`, R2 bucket
   `solo-empire-telegram`, binding `TELEGRAM_BUCKET`); groups and channels are dropped unstored.
 - Secrets: `TELEGRAM_SALES_BOT_TOKEN`, `TELEGRAM_SALES_WEBHOOK_SECRET` (checked against the
   `X-Telegram-Bot-Api-Secret-Token` header; give the same value to `setWebhook` as `secret_token`) and
-  `TELEGRAM_OWNER_CHAT_ID`. Without them the route answers 503.
+  `TELEGRAM_OWNER_CHAT_ID` (the owner must send /start to the bot once). Without any of them the route answers 503.
 
 Known gaps: the owner can relay text only (no photos/files); same retention and failed-send gaps as LINE.
 

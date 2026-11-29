@@ -308,7 +308,7 @@ async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike,
 
 // Telegram sales bot (src/telegram.ts). Telegram retries a non-2xx, so storage happens before the 200.
 async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
-  if (!env.TELEGRAM_SALES_BOT_TOKEN || !env.TELEGRAM_SALES_WEBHOOK_SECRET || !env.TELEGRAM_BUCKET) {
+  if (!env.TELEGRAM_SALES_BOT_TOKEN || !env.TELEGRAM_SALES_WEBHOOK_SECRET || !env.TELEGRAM_BUCKET || !env.TELEGRAM_OWNER_CHAT_ID) {
     return reject(503, 'not_configured');
   }
   if (!verifyTelegramSecret(request.headers.get('x-telegram-bot-api-secret-token'), env.TELEGRAM_SALES_WEBHOOK_SECRET)) {
