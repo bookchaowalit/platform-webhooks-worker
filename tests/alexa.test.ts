@@ -16,6 +16,9 @@ import {
   spkiHash,
   splitPem,
   type AlexaRequestEnvelope,
+  certCacheSize,
+  clearCertCache,
+  CERT_CACHE_MAX,
 } from '../src/alexa.js';
 import type { OffersDoc } from '../src/line.js';
 import { handleRequest, type Env } from '../src/worker.js';
@@ -77,6 +80,9 @@ test('cert URL rules from Amazon', () => {
   assert.equal(isValidCertUrl('https://s3.amazonaws.com/echo.api/../invalid/x.pem'), false);
   assert.equal(isValidCertUrl(null), false);
   assert.equal(isValidCertUrl('not a url'), false);
+  assert.equal(isValidCertUrl('https://s3.amazonaws.com/echo.api/x.pem?bust=1'), false);
+  assert.equal(isValidCertUrl('https://s3.amazonaws.com/echo.api/x.pem#a'), false);
+  assert.equal(isValidCertUrl('https://user:pw@s3.amazonaws.com/echo.api/x.pem'), false);
 });
 
 test("Amazon's real signing chain (2023) passes the pinned roots while it was valid, not after", () => {
@@ -86,6 +92,41 @@ test("Amazon's real signing chain (2023) passes the pinned roots while it was va
   assert.equal(checkChain(real.slice(0, 2), Date.parse('2023-06-01T00:00:00Z')), 'certificate_chain'); // stops before a trusted root
   assert.equal(checkChain(real, Date.parse('2023-06-01T00:00:00Z'), new Set()), 'certificate_chain');
   assert.equal(checkChain([], 0), 'no_certificate');
+});
+
+test('certificate cache: only verified chains, bounded; a rejected chain is never cached', async () => {
+  clearCertCache();
+  const ok = signed(envelope({ type: 'LaunchRequest' }));
+  await handleAlexaBody(ok.headers, ok.body, { ALEXA_SKILL_ID: SKILL }, certFetcher(), now, trusted);
+  assert.equal(certCacheSize(), 1);
+  clearCertCache();
+  await handleAlexaBody(ok.headers, ok.body, { ALEXA_SKILL_ID: SKILL }, certFetcher(), now); // real roots reject the test CA
+  assert.equal(certCacheSize(), 0);
+  for (let i = 0; i < CERT_CACHE_MAX + 3; i++) {
+    const r = signed(envelope({ type: 'LaunchRequest' }));
+    const url = `https://s3.amazonaws.com/echo.api/cert-${i}.pem`;
+    r.headers.set('SignatureCertChainUrl', url);
+    const fetcher = (async (input: RequestInfo | URL) => (String(input) === url ? new Response(chainPem) : Response.json(doc))) as typeof fetch;
+    await handleAlexaBody(r.headers, r.body, { ALEXA_SKILL_ID: SKILL }, fetcher, now, trusted);
+  }
+  assert.equal(certCacheSize(), CERT_CACHE_MAX);
+  const huge = signed(envelope({ type: 'LaunchRequest' }));
+  huge.headers.set('SignatureCertChainUrl', 'https://s3.amazonaws.com/echo.api/huge.pem');
+  const bigFetcher = (async () => new Response('x'.repeat(70_000))) as unknown as typeof fetch;
+  assert.deepEqual(await (await handleAlexaBody(huge.headers, huge.body, { ALEXA_SKILL_ID: SKILL }, bigFetcher, now, trusted)).json(), { error: 'cert_fetch' });
+  clearCertCache();
+});
+
+test('an expired intermediate fails the chain even when the leaf is in date', () => {
+  // root (10 y) -> intermediate (1 day) -> leaf (10 y): two days later only the intermediate is out of date.
+  ssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'mid.key', '-out', 'mid.csr', '-subj', '/CN=Short Intermediate');
+  writeFileSync(join(dir, 'ca.ext'), 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n');
+  ssl('x509', '-req', '-in', 'mid.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial', '-out', 'mid.crt', '-days', '1', '-extfile', 'ca.ext');
+  ssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'leaf2.key', '-out', 'leaf2.csr', '-subj', '/CN=echo-api.amazon.com');
+  ssl('x509', '-req', '-in', 'leaf2.csr', '-CA', 'mid.crt', '-CAkey', 'mid.key', '-CAcreateserial', '-out', 'leaf2.crt', '-days', '3650', '-extfile', 'san.ext');
+  const chain = splitPem(['leaf2.crt', 'mid.crt', 'ca.crt'].map((f) => readFileSync(join(dir, f), 'utf8')).join(''));
+  assert.equal(checkChain(chain, now, trusted), null);
+  assert.equal(checkChain(chain, now + 2 * 86_400_000, trusted), 'certificate_expired');
 });
 
 test('a genuine signed request gets an answer; tampering, wrong skill, stale time and bad signatures get 400', async () => {
@@ -140,6 +181,13 @@ test('SEO plans pay directly; monthly ones say so; spoken names match without re
   assert.match(once.response.outputSpeech!.text, /card or PromptPay/);
   assert.equal(findOffer(doc, { value: 'business website' })?.offer.id, 'business-website-v1');
   assert.equal(findOffer(doc, { value: '' }), null);
+  // "automation" fits two packages: no guess, ask back.
+  const ambiguous = { ...doc, build_offers: [...doc.build_offers, { ...doc.build_offers[0], id: 'custom-automation-v1', name: 'Custom Business Automation' }] };
+  assert.equal(findOffer(ambiguous, { value: 'automation' }), null);
+  const ask = alexaReply({ request: { type: 'IntentRequest', intent: { name: 'OfferPriceIntent', slots: { OfferName: { value: 'automation' } } } } }, ambiguous)!;
+  assert.equal(ask.response.outputSpeech!.text, 'Did you mean Business Website + Automation or Custom Business Automation?');
+  assert.equal(ask.response.card, undefined);
+  assert.equal(findOffer(ambiguous, { value: 'custom business automation' })?.offer.id, 'custom-automation-v1');
   const unknown = alexaReply({ request: { type: 'IntentRequest', intent: { name: 'OfferPriceIntent', slots: { OfferName: { value: 'spaceship' } } } } }, doc)!;
   assert.equal(unknown.response.shouldEndSession, false);
 });
@@ -154,6 +202,7 @@ test('list, help, stop, fallback, session end and a missing price list', () => {
   assert.match(intent('AMAZON.FallbackIntent').response.outputSpeech!.text, /can't help/);
   assert.equal(alexaReply({ request: { type: 'SessionEndedRequest' } }, doc), null);
   assert.match(alexaReply({ request: { type: 'LaunchRequest' } }, null)!.response.outputSpeech!.text, /not available/);
+  assert.equal(alexaReply({ request: { type: 'IntentRequest', intent: { name: 'AMAZON.StopIntent' } } }, null)!.response.outputSpeech!.text, 'Goodbye.');
   assert.equal(alexaReply({ request: { type: 'CanFulfillIntentRequest' } }, doc)!.response.shouldEndSession, true);
 });
 

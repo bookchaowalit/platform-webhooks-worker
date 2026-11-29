@@ -44,7 +44,8 @@ export function isValidCertUrl(raw: string | null): boolean {
     url.protocol === 'https:' &&
     url.hostname.toLowerCase() === 's3.amazonaws.com' &&
     (url.port === '' || url.port === '443') &&
-    url.pathname.startsWith('/echo.api/') // URL() already resolved any ../
+    url.pathname.startsWith('/echo.api/') && // URL() already resolved any ../
+    url.search === '' && url.hash === '' && url.username === '' && url.password === '' // Amazon's URLs never have them
   );
 }
 
@@ -62,6 +63,8 @@ export function checkChain(certs: X509Certificate[], nowMs: number, trusted: Rea
   if (nowMs < Date.parse(leaf.validFrom) || nowMs > Date.parse(leaf.validTo)) return 'certificate_expired';
   if (!(leaf.subjectAltName ?? '').split(', ').includes('DNS:echo-api.amazon.com')) return 'certificate_san';
   for (let i = 0; i < certs.length; i++) {
+    // Every certificate on the way to the trusted key must be in date, not only the leaf.
+    if (nowMs < Date.parse(certs[i].validFrom) || nowMs > Date.parse(certs[i].validTo)) return 'certificate_expired';
     if (trusted.has(spkiHash(certs[i]))) return null; // reached a trusted root key
     const issuer = certs[i + 1];
     if (!issuer || !certs[i].checkIssued(issuer) || !certs[i].verify(issuer.publicKey)) return 'certificate_chain';
@@ -78,16 +81,29 @@ export function verifyBodySignature(leaf: X509Certificate, signatureB64: string 
   }
 }
 
+// Only chains that passed checkChain are cached, at most CERT_CACHE_MAX of them (oldest evicted), so
+// unverified requests can never grow it; Amazon uses one or two chain URLs at a time.
+export const CERT_CACHE_MAX = 4;
+const CERT_CACHE_MS = 60 * 60 * 1000;
+const CERT_MAX_BYTES = 64 * 1024;
 const certCache = new Map<string, { certs: X509Certificate[]; at: number }>();
+export const clearCertCache = () => certCache.clear();
+export const certCacheSize = () => certCache.size;
 
-async function certsFor(url: string, fetcher: typeof fetch, nowMs: number): Promise<X509Certificate[] | null> {
-  const hit = certCache.get(url);
-  if (hit && nowMs - hit.at < 60 * 60 * 1000) return hit.certs;
+async function fetchCerts(url: string, fetcher: typeof fetch): Promise<X509Certificate[] | null> {
   const res = await fetcher(url, { signal: AbortSignal.timeout(5_000) });
   if (!res.ok) return null;
-  const certs = splitPem(await res.text());
+  const declared = Number(res.headers.get('content-length') ?? '0');
+  if (declared > CERT_MAX_BYTES) return null;
+  const text = await res.text();
+  if (text.length > CERT_MAX_BYTES) return null;
+  return splitPem(text);
+}
+
+function remember(url: string, certs: X509Certificate[], nowMs: number) {
+  certCache.delete(url);
   certCache.set(url, { certs, at: nowMs });
-  return certs;
+  while (certCache.size > CERT_CACHE_MAX) certCache.delete(certCache.keys().next().value!);
 }
 
 /** Verifies an Alexa request; null when it is genuine, otherwise the reason (answered with 400). */
@@ -100,15 +116,20 @@ export async function verifyAlexaRequest(
 ): Promise<string | null> {
   const certUrl = headers.get('SignatureCertChainUrl');
   if (!isValidCertUrl(certUrl)) return 'cert_url';
-  let certs: X509Certificate[] | null;
-  try {
-    certs = await certsFor(certUrl!, fetcher, nowMs);
-  } catch {
-    return 'cert_fetch';
+  const hit = certCache.get(certUrl!);
+  let certs: X509Certificate[] | null = hit && nowMs - hit.at < CERT_CACHE_MS ? hit.certs : null;
+  if (!certs) {
+    try {
+      certs = await fetchCerts(certUrl!, fetcher);
+    } catch {
+      return 'cert_fetch';
+    }
+    if (!certs) return 'cert_fetch';
   }
-  if (!certs) return 'cert_fetch';
+  // Re-checked even from the cache: a cached chain can expire.
   const chain = checkChain(certs, nowMs, trusted);
   if (chain) return chain;
+  if (hit?.certs !== certs) remember(certUrl!, certs, nowMs);
   if (!verifyBodySignature(certs[0], headers.get('Signature-256'), rawBody)) return 'signature';
   return null;
 }
@@ -164,7 +185,18 @@ export function findOffer(doc: OffersDoc, slot: Slot | undefined) {
   }
   const spoken = norm(slot?.value ?? '');
   if (!spoken) return null;
-  return all.find((x) => norm(x.offer.name).includes(spoken) || spoken.includes(norm(x.offer.name))) ?? null;
+  const exact = all.find((x) => norm(x.offer.name) === spoken);
+  if (exact) return exact;
+  // Only a single loose match counts: "automation" fits two packages, so the skill asks instead of guessing.
+  const loose = all.filter((x) => norm(x.offer.name).includes(spoken) || spoken.includes(norm(x.offer.name)));
+  return loose.length === 1 ? loose[0] : null;
+}
+
+/** Packages whose name contains the spoken words, for "did you mean ..." when more than one fits. */
+export function candidates(doc: OffersDoc, slot: Slot | undefined): string[] {
+  const spoken = norm(slot?.value ?? '');
+  if (!spoken) return [];
+  return [...doc.build_offers, ...doc.seo_plans].filter((o) => norm(o.name).includes(spoken)).map((o) => o.name);
 }
 
 export function listSpeech(doc: OffersDoc): string {
@@ -175,7 +207,11 @@ export function listSpeech(doc: OffersDoc): string {
 
 export function offerResponse(doc: OffersDoc, slot: Slot | undefined): AlexaResponse {
   const found = findOffer(doc, slot);
-  if (!found) return say("Sorry, I didn't catch which offer. Say: list offers, to hear them all.", false);
+  if (!found) {
+    const options = candidates(doc, slot);
+    if (options.length > 1) return say(`Did you mean ${options.slice(0, -1).join(', ')} or ${options.at(-1)}?`, false);
+    return say("Sorry, I didn't catch which offer. Say: list offers, to hear them all.", false);
+  }
   if (found.kind === 'build') {
     const o = found.offer;
     return say(
@@ -207,6 +243,8 @@ export function offerResponse(doc: OffersDoc, slot: Slot | undefined): AlexaResp
 export function alexaReply(envelope: AlexaRequestEnvelope, doc: OffersDoc | null): AlexaResponse | null {
   const { request } = envelope;
   if (request.type === 'SessionEndedRequest') return null; // no speech allowed
+  const name = request.type === 'IntentRequest' ? request.intent?.name : undefined;
+  if (name === 'AMAZON.StopIntent' || name === 'AMAZON.CancelIntent') return say('Goodbye.', true); // no catalog needed
   if (!doc) return say('Sorry, the price list is not available right now. Please try again in a minute.', true);
   if (request.type === 'LaunchRequest') {
     return say('Welcome to Solo Empire. We build LINE chatbots, booking systems, websites, sales dashboards and automation, and we write SEO reports. Say: list offers, or ask the price of one.', false);
@@ -219,9 +257,6 @@ export function alexaReply(envelope: AlexaRequestEnvelope, doc: OffersDoc | null
       return offerResponse(doc, request.intent.slots?.OfferName);
     case 'AMAZON.HelpIntent':
       return say('You can say: list offers, or ask: how much is the business website? I will send the link to your Alexa app.', false);
-    case 'AMAZON.StopIntent':
-    case 'AMAZON.CancelIntent':
-      return say('Goodbye.', true);
     default:
       return say("Sorry, I can't help with that. Say: list offers, or ask the price of an offer.", false);
   }
@@ -251,6 +286,9 @@ export async function handleAlexaBody(
   if (appId !== env.ALEXA_SKILL_ID) return json({ error: 'wrong_skill' }, 400);
   const ts = Date.parse(envelope.request?.timestamp ?? '');
   if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > TIMESTAMP_TOLERANCE_MS) return json({ error: 'stale' }, 400);
-  const reply = alexaReply(envelope, await loadOffers(env, fetcher));
+  const t = envelope.request?.type;
+  const intent = envelope.request?.intent?.name;
+  const needsCatalog = t !== 'SessionEndedRequest' && intent !== 'AMAZON.StopIntent' && intent !== 'AMAZON.CancelIntent';
+  const reply = alexaReply(envelope, needsCatalog ? await loadOffers(env, fetcher) : null);
   return reply ? json(reply) : json({ version: '1.0', response: {} });
 }

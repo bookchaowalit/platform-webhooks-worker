@@ -113,6 +113,11 @@ test('quote button: quote reply, quiet window, owner notified; later text only r
   const later = fakeFetch();
   await handleUpdate(textUpdate('ร้านขายเสื้อ อยากให้ลูกค้าสั่งผ่านแชต'), env(b.bucket), later.fetcher);
   assert.deepEqual(later.calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
+  // Pressing the quote button again inside the quiet window: the owner sees it, the customer gets nothing new.
+  const again = fakeFetch();
+  await handleUpdate({ update_id: 3, callback_query: { id: 'cb2', from: { id: CUSTOMER }, data: 'quote:line-chatbot-sme-v1', message: { chat: { id: CUSTOMER, type: 'private' } } } }, env(b.bucket), again.fetcher);
+  assert.deepEqual(again.calls.map((c) => c.method), ['answerCallbackQuery', 'sendMessage', 'copyMessage'].slice(0, again.calls.length));
+  assert.ok(again.calls.every((c) => c.method === 'answerCallbackQuery' || c.body.chat_id === OWNER), 'nothing new to the customer');
 });
 
 test('owner reply to a relayed message reaches the customer; a stray owner message gets help text', async () => {
@@ -311,10 +316,22 @@ test('a customer edit reaches the owner marked as edited; no reply to the custom
   assert.equal(calls[1].method, 'copyMessage');
 });
 
-test('update claims are scoped to the week; an owner Reply starting with "/" still reaches the customer', async () => {
-  const t = Date.UTC(2026, 10, 29);
-  assert.equal(updateMarker(5, t), updateMarker(5, t + 3600_000));
-  assert.notEqual(updateMarker(5, t), updateMarker(5, t + 8 * 86_400_000));
+test('a re-send across any day/week boundary is skipped; a recycled update_id days later is handled', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch();
+  const u = textUpdate('สวัสดีครับ');
+  const monday = Date.UTC(2026, 10, 30); // the old ISO-week key split here
+  await handleUpdate(u, env(b.bucket), fetcher, monday - 60_000);
+  const first = calls.length;
+  assert.ok(first > 0);
+  await handleUpdate(u, env(b.bucket), fetcher, monday + 60_000); // Telegram re-send after midnight Monday
+  assert.equal(calls.length, first);
+  assert.equal(b.store.get(updateMarker(u.update_id)), String(monday - 60_000));
+  await handleUpdate(u, env(b.bucket), fetcher, monday + 3 * 86_400_000); // same id reused after a quiet spell
+  assert.ok(calls.length > first);
+});
+
+test('an owner Reply starting with "/" still reaches the customer', async () => {
   const b = memBucket();
   b.store.set(relayKey(OWNER, 555), String(CUSTOMER));
   const { fetcher, calls } = fakeFetch();

@@ -267,15 +267,15 @@ async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof
   await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: sent.ok ? '✅ ส่งถึงลูกค้าแล้ว' : '❌ ส่งไม่สำเร็จ (ลูกค้าอาจบล็อกบอท)' }, fetcher);
 }
 
+/** One marker per update_id; its value is the claim time in ms. */
+export const updateMarker = (id: number) => `control/telegram/updates/${id}`;
+
 /**
- * Re-sends come within minutes, but Telegram restarts update_id at a random value after a quiet week, so
- * the claim is scoped to the ISO week: an old marker can never swallow a new update with the same id.
+ * Telegram re-sends an update it got no 200 for, within its 24 h retention; it can restart update_id at a
+ * random value after a quiet week. So a marker younger than UPDATE_REUSE_MS means "already handled", and an
+ * older one belongs to a recycled id and is taken over (no time boundary can split one update's re-sends).
  */
-export function updateMarker(id: number, nowMs: number): string {
-  const d = new Date(nowMs);
-  const week = Math.floor((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 86_400_000 + 3) / 7);
-  return `control/telegram/updates/w${week}/${id}`;
-}
+export const UPDATE_REUSE_MS = 2 * 86_400_000;
 
 /** Telegram re-sends an update it did not get a 200 for: handle each update_id once. */
 export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: typeof fetch = fetch, nowMs = Date.now()): Promise<void> {
@@ -283,10 +283,15 @@ export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: 
     // Atomic claim: only the first request for an update_id gets to write the marker.
     // A write error throws (the route answers 503 and Telegram re-sends); only a failed
     // precondition (null) means the update was already claimed.
-    const claimed = await env.TELEGRAM_BUCKET.put(updateMarker(update.update_id, nowMs), '', {
+    const key = updateMarker(update.update_id);
+    const claimed = await env.TELEGRAM_BUCKET.put(key, String(nowMs), {
       httpMetadata: { contentType: 'text/plain' }, onlyIf: { etagDoesNotMatch: '*' },
     });
-    if (!claimed) return;
+    if (!claimed) {
+      const previous = Number(await env.TELEGRAM_BUCKET.get?.(key).then((o) => o?.text()).catch(() => undefined));
+      if (!(nowMs - previous > UPDATE_REUSE_MS)) return; // a re-send (or an unreadable marker): skip
+      await env.TELEGRAM_BUCKET.put(key, String(nowMs), { httpMetadata: { contentType: 'text/plain' } });
+    }
   }
   return handleOnce(update, env, fetcher, nowMs);
 }
@@ -302,11 +307,15 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
       const offerId = cb.data.slice('quote:'.length);
       const doc = await loadOffers({ LINE_OFFERS_URL: env.LINE_OFFERS_URL }, fetcher);
       const name = doc?.build_offers.find((o) => o.id === offerId)?.thaiName;
+      // Same quiet window as a typed quote request: inside it the owner still sees the tap, the customer
+      // gets no second automatic message and the window is not restarted.
+      const quoting = await within(env, quotingKey(chatId), QUOTING_SECONDS, nowMs);
       const relayed = await relayToOwner(env, { message_id: 0, chat: cb.message.chat, from: cb.from, text: `${QUOTE_PREFIX}: ${name ?? offerId}` }, '📝 ขอใบเสนอราคา · ', fetcher);
       if (!relayed) {
         await tgCall(env, 'sendMessage', unreachableMessage(chatId), fetcher);
         return;
       }
+      if (quoting) return;
       const sent = await tgCall(env, 'sendMessage', quoteMessage(chatId, name), fetcher);
       if (sent.ok) await mark(env, quotingKey(chatId));
     }
