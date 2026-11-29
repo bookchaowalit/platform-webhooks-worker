@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { handleUpdate, offersMessage, relayKey, type TelegramEnv, type TgUpdate } from '../src/telegram.js';
+import { handleRequest, type Env } from '../src/worker.js';
+import type { OffersDoc } from '../src/line.js';
+
+// Test-only fixtures; not real credentials.
+const botValue = ['fixture', 'bot', 'value'].join('-');
+const hookSecret = ['fixture', 'hook', 'secret'].join('-');
+const OWNER = '9000';
+const CUSTOMER = 4242;
+
+const doc: OffersDoc = {
+  version: 1,
+  build_offers: [{
+    id: 'line-chatbot-sme-v1', name: 'LINE OA Chatbot', thaiName: 'แชตบอท LINE OA', summary: 'ตอบคำถาม',
+    fromThb: 20000, toThb: 50000, depositThb: 10000, depositUrl: 'https://buy.stripe.com/dep1',
+    maintenanceThb: 3000, maintenanceUrl: 'https://buy.stripe.com/care1',
+  }],
+  seo_plans: [
+    { id: 's1', name: 'Focused start', detail: 'x', thb: 6900, monthly: false, thbUrl: 'https://buy.stripe.com/seo1' },
+    { id: 's2', name: 'Monthly report', detail: 'x', thb: 14900, monthly: true, thbUrl: 'https://buy.stripe.com/seo2' },
+  ],
+};
+
+type Call = { method: string; body: Record<string, unknown> };
+function fakeFetch(offers: unknown = doc) {
+  const calls: Call[] = [];
+  let nextId = 100;
+  const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.startsWith('https://api.telegram.org/')) {
+      assert.ok(u.includes(`/bot${botValue}/`));
+      const method = u.split('/').pop() as string;
+      calls.push({ method, body: JSON.parse(String(init?.body)) });
+      return Response.json({ ok: true, result: { message_id: nextId++ } });
+    }
+    return offers === null ? new Response('no', { status: 500 }) : Response.json(offers);
+  }) as typeof fetch;
+  return { fetcher, calls };
+}
+
+function memBucket(recent: string[] = []) {
+  const store = new Map<string, string>();
+  return {
+    store,
+    bucket: {
+      async put(key: string, value: string) { store.set(key, value); return null; },
+      async head(key: string) { return recent.includes(key) || store.has(key) ? { uploaded: new Date() } : null; },
+      async get(key: string) { const v = store.get(key); return v === undefined ? null : { text: async () => v }; },
+    },
+  };
+}
+
+function env(bucket = memBucket().bucket): TelegramEnv {
+  return { TELEGRAM_BUCKET: bucket, TELEGRAM_SALES_BOT_TOKEN: botValue, TELEGRAM_OWNER_CHAT_ID: OWNER };
+}
+
+const textUpdate = (text: string, chatId = CUSTOMER, extra: Record<string, unknown> = {}): TgUpdate => ({
+  update_id: 1, message: { message_id: 7, date: 1_795_900_000, chat: { id: chatId, type: 'private' }, from: { id: chatId, first_name: 'ลูกค้า' }, text, ...extra },
+});
+
+test('offers message: quote button first, deposit link carries a random ref, SEO says card-only for monthly', () => {
+  const ref = 'c'.repeat(32);
+  const m = offersMessage(CUSTOMER, doc, ref);
+  const rows = m.reply_markup!.inline_keyboard;
+  assert.deepEqual(rows[0][0], { text: 'ขอใบเสนอราคา · LINE OA Chatbot', callback_data: 'quote:line-chatbot-sme-v1' });
+  assert.equal(rows[0][1].url, `https://buy.stripe.com/dep1?client_reference_id=tg_${ref}`);
+  assert.match(m.text, /Monthly report: ฿14,900 \/ เดือน \(บัตรเท่านั้น\)/);
+  assert.match(m.text, /มัดจำ 50% จ่ายหลังตกลงใบเสนอราคาแล้ว/);
+  for (const row of rows) for (const b of row) if (b.callback_data) assert.ok(new TextEncoder().encode(b.callback_data).length <= 64);
+});
+
+test('/start sends the welcome and the catalog', async () => {
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate(textUpdate('/start'), env(), fetcher);
+  assert.equal(calls.length, 2);
+  assert.match(String(calls[1].body.text), /แพ็กเกจและราคา/);
+});
+
+test('catalog falls back to the /pricing link when offers.json is down', async () => {
+  const { fetcher, calls } = fakeFetch(null);
+  await handleUpdate(textUpdate('ดูราคา'), env(), fetcher);
+  assert.equal(calls.length, 1);
+  assert.match(String(calls[0].body.text), /agency\.bookchaowalit\.com\/pricing/);
+});
+
+test('free text goes to the owner and gets one ack; a second message the same day only goes to the owner', async () => {
+  const b = memBucket();
+  const first = fakeFetch();
+  await handleUpdate(textUpdate('อยากทำระบบจองคิว ราคาเท่าไหร่'), env(b.bucket), first.fetcher);
+  assert.deepEqual(first.calls.map((c) => c.body.chat_id), [OWNER, CUSTOMER]);
+  assert.match(String(first.calls[0].body.text), /อยากทำระบบจองคิว/);
+  assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
+  const second = fakeFetch();
+  await handleUpdate(textUpdate('ขอบคุณครับ'), env(b.bucket), second.fetcher);
+  assert.deepEqual(second.calls.map((c) => c.body.chat_id), [OWNER]);
+});
+
+test('quote button: quote reply, quiet window, owner notified; later text only reaches the owner', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate({ update_id: 2, callback_query: { id: 'cb1', from: { id: CUSTOMER }, data: 'quote:line-chatbot-sme-v1', message: { chat: { id: CUSTOMER, type: 'private' } } } }, env(b.bucket), fetcher);
+  assert.deepEqual(calls.map((c) => c.method), ['answerCallbackQuery', 'sendMessage', 'sendMessage']);
+  assert.match(String(calls[1].body.text), /รับเรื่องขอใบเสนอราคา \(แชตบอท LINE OA\)/);
+  assert.equal(calls[2].body.chat_id, OWNER);
+  assert.ok(b.store.has(`control/telegram/quoting/${CUSTOMER}`));
+  const later = fakeFetch();
+  await handleUpdate(textUpdate('ร้านขายเสื้อ อยากให้ลูกค้าสั่งผ่านแชต'), env(b.bucket), later.fetcher);
+  assert.deepEqual(later.calls.map((c) => c.body.chat_id), [OWNER]);
+});
+
+test('owner reply to a relayed message reaches the customer; a stray owner message gets help text', async () => {
+  const b = memBucket();
+  b.store.set(relayKey(555), String(CUSTOMER));
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate(textUpdate('ได้ครับ เดี๋ยวส่งใบเสนอราคาให้', Number(OWNER), { reply_to_message: { message_id: 555 } }), env(b.bucket), fetcher);
+  assert.deepEqual(calls.map((c) => c.body.chat_id), [CUSTOMER, Number(OWNER)]);
+  assert.equal(calls[0].body.text, 'ได้ครับ เดี๋ยวส่งใบเสนอราคาให้');
+  const stray = fakeFetch();
+  await handleUpdate(textUpdate('hello', Number(OWNER)), env(b.bucket), stray.fetcher);
+  assert.equal(stray.calls.length, 1);
+  assert.match(String(stray.calls[0].body.text), /Reply/);
+});
+
+test('group messages are ignored', async () => {
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate({ update_id: 3, message: { message_id: 1, chat: { id: -5, type: 'group' }, text: 'ดูราคา' } }, env(), fetcher);
+  assert.equal(calls.length, 0);
+});
+
+// --- route ---------------------------------------------------------------------------------------
+
+function routeEnv(extra: Partial<Env> = {}) {
+  const b = memBucket();
+  const hookPuts: string[] = [];
+  const e: Env = {
+    HOOKS_BUCKET: { async put(key) { hookPuts.push(key); return null; } },
+    TELEGRAM_BUCKET: b.bucket,
+    TELEGRAM_SALES_BOT_TOKEN: botValue,
+    TELEGRAM_SALES_WEBHOOK_SECRET: hookSecret,
+    TELEGRAM_OWNER_CHAT_ID: OWNER,
+    ...extra,
+  };
+  return { env: e, store: b.store, hookPuts };
+}
+
+const post = (body: string, secret?: string) => new Request('https://hooks.example.com/telegram', {
+  method: 'POST', body, headers: { 'content-type': 'application/json', ...(secret ? { 'x-telegram-bot-api-secret-token': secret } : {}) },
+});
+
+test('/telegram: right secret stores the private update in the Telegram bucket and schedules handling', async () => {
+  const { env: e, store, hookPuts } = routeEnv();
+  const real = globalThis.fetch;
+  globalThis.fetch = fakeFetch().fetcher;
+  try {
+    const pending: Promise<unknown>[] = [];
+    const res = await handleRequest(post(JSON.stringify(textUpdate('สวัสดี')), hookSecret), e, { waitUntil: (p) => { pending.push(p); } });
+    assert.equal(res.status, 200);
+    await Promise.all(pending);
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.ok(store.has(`bronze/telegram/${new Date(1_795_900_000_000).toISOString().slice(0, 10).replaceAll('-', '/')}/1.json`));
+  assert.deepEqual(hookPuts, []);
+});
+
+test('/telegram: wrong or missing secret → 401; group update → 200 unstored; unconfigured → 503; GET → 405', async () => {
+  const body = JSON.stringify(textUpdate('x'));
+  for (const s of [undefined, 'wrong-fixture']) {
+    const { env: e, store } = routeEnv();
+    const res = await handleRequest(post(body, s), e, { waitUntil() {} });
+    assert.equal(res.status, 401);
+    assert.equal(store.size, 0);
+  }
+  const { env: e, store } = routeEnv();
+  const group = JSON.stringify({ update_id: 9, message: { message_id: 1, chat: { id: -5, type: 'group' }, text: 'x' } });
+  assert.equal((await handleRequest(post(group, hookSecret), e, { waitUntil() {} })).status, 200);
+  assert.equal(store.size, 0);
+  assert.equal((await handleRequest(post(body, hookSecret), routeEnv({ TELEGRAM_BUCKET: undefined }).env, { waitUntil() {} })).status, 503);
+  assert.equal((await handleRequest(new Request('https://hooks.example.com/telegram'), e, { waitUntil() {} })).status, 405);
+});

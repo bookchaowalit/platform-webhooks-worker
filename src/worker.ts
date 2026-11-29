@@ -5,6 +5,7 @@
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { lineEventKey, respond, verifyLineSignature, type LineBucket, type LineEvent } from './line.js';
+import { handleUpdate, updateKey, verifyTelegramSecret, type TelegramEnv, type TgUpdate } from './telegram.js';
 
 export interface R2BucketLike {
   put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
@@ -28,6 +29,10 @@ export interface Env {
   LINE_CHANNEL_SECRET?: string;
   LINE_CHANNEL_ACCESS_TOKEN?: string;
   LINE_OFFERS_URL?: string;
+  TELEGRAM_BUCKET?: TelegramEnv['TELEGRAM_BUCKET'];
+  TELEGRAM_SALES_BOT_TOKEN?: string;
+  TELEGRAM_SALES_WEBHOOK_SECRET?: string;
+  TELEGRAM_OWNER_CHAT_ID?: string;
 }
 
 export interface ExecutionContextLike {
@@ -301,6 +306,30 @@ async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike,
   return json({ received: true });
 }
 
+// Telegram sales bot (src/telegram.ts). Telegram retries a non-2xx, so storage happens before the 200.
+async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
+  if (!env.TELEGRAM_SALES_BOT_TOKEN || !env.TELEGRAM_SALES_WEBHOOK_SECRET || !env.TELEGRAM_BUCKET) {
+    return reject(503, 'not_configured');
+  }
+  if (!verifyTelegramSecret(request.headers.get('x-telegram-bot-api-secret-token'), env.TELEGRAM_SALES_WEBHOOK_SECRET)) {
+    return reject(401, 'invalid_secret');
+  }
+  const bytes = await readCappedBytes(request);
+  if (bytes === null) return reject(413, 'payload_too_large');
+  let update: TgUpdate;
+  try {
+    update = JSON.parse(new TextDecoder().decode(bytes)) as TgUpdate;
+  } catch {
+    return reject(400, 'invalid_payload');
+  }
+  if (typeof update?.update_id !== 'number') return reject(400, 'invalid_payload');
+  const chatType = update.message?.chat?.type ?? update.callback_query?.message?.chat?.type;
+  if (chatType !== 'private') return json({ received: true }); // groups/channels: dropped unstored
+  await env.TELEGRAM_BUCKET.put(updateKey(update, nowMs), JSON.stringify(update), { httpMetadata: { contentType: 'application/json' } });
+  ctx.waitUntil(handleUpdate(update, env));
+  return json({ received: true });
+}
+
 // A parked event means a failed forward: answer 503 so the uptime Worker alerts on Telegram.
 async function handleHealth(env: Env): Promise<Response> {
   if (!env.HOOKS_DLQ?.metrics) return json({ ok: true });
@@ -320,6 +349,10 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
   if (pathname === '/stripe') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     return handleStripe(request, env, ctx, nowSeconds);
+  }
+  if (pathname === '/telegram') {
+    if (request.method !== 'POST') return reject(405, 'method_not_allowed');
+    return handleTelegram(request, env, ctx);
   }
   if (pathname === '/line') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');

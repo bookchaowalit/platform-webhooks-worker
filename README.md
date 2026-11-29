@@ -131,6 +131,27 @@ Known gaps (Codex review 2026-11-29):
 - no rich-menu image in code (set the menu in LINE OA Manager with the action "postback: offers" or the
   text "ดูราคา").
 
+## Telegram sales bot (`/telegram`)
+
+`src/telegram.ts` runs a customer-facing Telegram bot (a new bot made with @BotFather, not the owner's
+notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
+
+- Same offers, prices and rules as the LINE bot: `/start`, `/prices`, the exact catalog commands (ดูราคา …)
+  or the "ดูแพ็กเกจและราคา" button → one message with every offer and an inline keyboard: "ขอใบเสนอราคา"
+  first for build work, the deposit link second, SEO plans straight to Stripe. Links carry
+  `client_reference_id=tg_<ref>` (`control/telegram/refs/<ref>` → chat id). offers.json down → `/pricing` link.
+- Telegram has no admin inbox, so the bot relays: every customer message (and quote request) is sent to
+  `TELEGRAM_OWNER_CHAT_ID` with the customer's name; the owner presses Reply on that message and the text goes
+  back to the customer (`control/telegram/relay/<owner message id>` → customer chat id).
+- The customer gets one acknowledgement a day, none during the 7-day window after a quote request.
+- Only private chats are handled and stored (`bronze/telegram/YYYY/MM/DD/<update_id>.json`, R2 bucket
+  `solo-empire-telegram`, binding `TELEGRAM_BUCKET`); groups and channels are dropped unstored.
+- Secrets: `TELEGRAM_SALES_BOT_TOKEN`, `TELEGRAM_SALES_WEBHOOK_SECRET` (checked against the
+  `X-Telegram-Bot-Api-Secret-Token` header; give the same value to `setWebhook` as `secret_token`) and
+  `TELEGRAM_OWNER_CHAT_ID`. Without them the route answers 503.
+
+Known gaps: the owner can relay text only (no photos/files); same retention and failed-send gaps as LINE.
+
 ## Owner deploy steps
 
 These steps need the owner's Cloudflare and Stripe access. Run them yourself;

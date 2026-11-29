@@ -24,6 +24,12 @@ bucket_name = "solo-empire-hooks"
 binding = "LINE_BUCKET"
 bucket_name = "solo-empire-line"
 
+# Telegram sales bot chats (src/telegram.ts), also kept away from the stripe-relay token.
+# Created once with: wrangler r2 bucket create solo-empire-telegram
+[[r2_buckets]]
+binding = "TELEGRAM_BUCKET"
+bucket_name = "solo-empire-telegram"
+
 # ADR-0008 queue plane. Created once with:
 #   wrangler queues create hooks-inbound && wrangler queues create hooks-inbound-dlq
 [[queues.producers]]

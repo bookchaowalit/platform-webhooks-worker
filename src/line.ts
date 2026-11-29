@@ -105,6 +105,8 @@ export const CATALOG_COMMANDS = ['ดูราคา', 'ราคา', 'ขอ�
   'price', 'prices', 'pricing', 'packages'];
 const normalize = (t: string) => t.normalize('NFC').toLowerCase().replace(/[\s.!?,ๆ]+/g, '').replace(/(ครับ|ค่ะ|คะ|นะ|จ้า)$/u, '');
 const COMMAND_SET = new Set(CATALOG_COMMANDS.map(normalize));
+/** True when a whole message is one of the short catalog commands (shared with the Telegram bot). */
+export const isCatalogCommand = (t: string) => COMMAND_SET.has(normalize(t));
 
 export const QUOTE_PREFIX = 'ขอใบเสนอราคา';
 /** After a quote request, free text is the project description: no catalog, no auto replies, for this long. */
@@ -120,7 +122,7 @@ export function intentOf(event: LineEvent): Intent {
   if (event.message?.type !== 'text') return 'other';
   const text = (event.message.text ?? '').trim();
   if (text.startsWith(QUOTE_PREFIX)) return 'quote';
-  return COMMAND_SET.has(normalize(text)) ? 'offers' : 'other';
+  return isCatalogCommand(text) ? 'offers' : 'other';
 }
 
 // --- messages ----------------------------------------------------------------------------------
@@ -129,10 +131,10 @@ const thb = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 export const formatThb = (n: number) => `฿${thb.format(n)}`;
 
 /** Stripe Payment Links accept client_reference_id (letters, digits, - and _ only, ≤200 chars). */
-export function withReference(url: string, ref: string | undefined): string {
+export function withReference(url: string, ref: string | undefined, channel: 'line' | 'tg' = 'line'): string {
   if (!ref || !/^[0-9a-f]{32}$/.test(ref)) return url;
   const u = new URL(url);
-  u.searchParams.set('client_reference_id', `line_${ref}`);
+  u.searchParams.set('client_reference_id', `${channel}_${ref}`);
   return u.toString();
 }
 
