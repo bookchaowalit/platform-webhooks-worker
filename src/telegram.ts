@@ -116,6 +116,8 @@ export const ackMessage = (chatId: number): Outgoing => ({
   reply_markup: { inline_keyboard: [[OFFERS_BUTTON]] },
 });
 
+export const OWNER_HELP = 'นี่คือบัญชีเจ้าของ: ข้อความจากลูกค้าจะมาที่นี่เป็น 💬 ให้กด Reply ที่ข้อความนั้นแล้วพิมพ์ตอบ ระบบจะส่งถึงลูกค้า · พิมพ์ /prices เพื่อดูแพ็กเกจแบบที่ลูกค้าเห็น · ทดสอบฝั่งลูกค้าต้องใช้ Telegram บัญชีอื่น';
+
 export const welcomeText = 'สวัสดีครับ รับทำระบบ LINE OA, เว็บไซต์, แดชบอร์ด และงานอัตโนมัติสำหรับธุรกิจ ดูแพ็กเกจด้านล่าง หรือพิมพ์เล่างานที่อยากได้ทิ้งไว้ได้เลย';
 
 function customerLabel(from: TgUser | undefined, chatId: number): string {
@@ -286,7 +288,12 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
   const chatId = msg.chat.id;
 
   if (env.TELEGRAM_OWNER_CHAT_ID && String(chatId) === env.TELEGRAM_OWNER_CHAT_ID) {
-    if (msg.text?.startsWith('/')) return; // the owner's own /start etc.
+    const cmd = (msg.text ?? '').trim();
+    if (cmd === '/prices' || cmd === '/pricing') return sendOffers(env, chatId, fetcher, nowMs); // preview
+    if (cmd.startsWith('/')) {
+      await tgCall(env, 'sendMessage', { chat_id: chatId, text: OWNER_HELP }, fetcher);
+      return;
+    }
     return relayToCustomer(env, msg, fetcher);
   }
 

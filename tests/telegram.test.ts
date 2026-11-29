@@ -263,3 +263,13 @@ test('/telegram: an R2 error on the update claim answers 503 so Telegram re-send
   const res = await handleRequest(post(JSON.stringify(textUpdate('สวัสดี')), hookSecret), { ...e, TELEGRAM_BUCKET: failing }, { waitUntil() {} });
   assert.equal(res.status, 503);
 });
+
+test('owner /start gets the owner help; owner /prices previews the catalog', async () => {
+  const a = fakeFetch();
+  await handleUpdate(textUpdate('/start', Number(OWNER)), env(), a.fetcher);
+  assert.equal(a.calls.length, 1);
+  assert.match(String(a.calls[0].body.text), /บัญชีเจ้าของ/);
+  const b = fakeFetch();
+  await handleUpdate(textUpdate('/prices', Number(OWNER)), env(), b.fetcher);
+  assert.match(String(b.calls[0].body.text), /แพ็กเกจและราคา/);
+});
