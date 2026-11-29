@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { handleUpdate, offersMessage, quoteCallback, relayKey, type TelegramEnv, type TgUpdate } from '../src/telegram.js';
+import { handleUpdate, offersMessage, quoteCallback, relayKey, updateMarker, type TelegramEnv, type TgUpdate } from '../src/telegram.js';
 import { handleRequest, type Env } from '../src/worker.js';
 import type { OffersDoc } from '../src/line.js';
 
@@ -95,7 +95,7 @@ test('free text goes to the owner and gets one ack; a second message the same da
   const first = fakeFetch();
   await handleUpdate(textUpdate('อยากทำระบบจองคิว ราคาเท่าไหร่'), env(b.bucket), first.fetcher);
   assert.deepEqual(first.calls.map((c) => c.body.chat_id), [OWNER, OWNER, CUSTOMER]);
-  assert.deepEqual(first.calls[1], { method: 'copyMessage', body: { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 7 } });
+  assert.deepEqual(first.calls[1], { method: 'copyMessage', body: { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 7, reply_parameters: { message_id: 100, allow_sending_without_reply: true } } });
   assert.equal(b.store.get(relayKey(OWNER, 100)), String(CUSTOMER));
   const second = fakeFetch();
   await handleUpdate(textUpdate('ขอบคุณครับ'), env(b.bucket), second.fetcher);
@@ -297,7 +297,7 @@ test('a photo without caption is copied to the owner and is reply-able', async (
   const u: TgUpdate = { update_id: 99001, message: { message_id: 55, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER } } };
   await handleUpdate(u, env(b.bucket), fetcher);
   const copy = calls.find((c) => c.method === 'copyMessage');
-  assert.deepEqual(copy?.body, { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 55 });
+  assert.deepEqual(copy?.body, { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 55, reply_parameters: { message_id: 100, allow_sending_without_reply: true } });
   assert.equal(b.store.get(relayKey(OWNER, 100)), String(CUSTOMER));
 });
 
@@ -309,4 +309,16 @@ test('a customer edit reaches the owner marked as edited; no reply to the custom
   assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
   assert.match(String(calls[0].body.text), /✏️ แก้ไขข้อความ/);
   assert.equal(calls[1].method, 'copyMessage');
+});
+
+test('update claims are scoped to the week; an owner Reply starting with "/" still reaches the customer', async () => {
+  const t = Date.UTC(2026, 10, 29);
+  assert.equal(updateMarker(5, t), updateMarker(5, t + 3600_000));
+  assert.notEqual(updateMarker(5, t), updateMarker(5, t + 8 * 86_400_000));
+  const b = memBucket();
+  b.store.set(relayKey(OWNER, 555), String(CUSTOMER));
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate(textUpdate('/contact ส่งใบเสนอราคาแล้วครับ', Number(OWNER), { reply_to_message: { message_id: 555 } }), env(b.bucket), fetcher);
+  assert.equal(calls[0].method, 'copyMessage');
+  assert.equal(calls[0].body.chat_id, CUSTOMER);
 });

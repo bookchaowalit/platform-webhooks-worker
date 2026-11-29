@@ -207,8 +207,14 @@ async function relayToOwner(env: TelegramEnv, msg: TgMessage, note: string, fetc
   };
 
   if (msg.message_id > 0) {
-    const header = await sendText(`${label}\n↩️ กด Reply ที่ข้อความนี้หรือข้อความถัดไปเพื่อตอบลูกค้า`);
-    const copied = await tgCall(env, 'copyMessage', { chat_id: env.TELEGRAM_OWNER_CHAT_ID, from_chat_id: msg.chat.id, message_id: msg.message_id }, fetcher);
+    const headerSent = await tgCall(env, 'sendMessage', { chat_id: env.TELEGRAM_OWNER_CHAT_ID, text: `${label}\n↩️ กด Reply ที่ข้อความนี้ หรือที่ข้อความของลูกค้าที่ตอบกลับหัวข้อนี้` }, fetcher);
+    const headerId = headerSent.result?.message_id;
+    const header = headerSent.ok && typeof headerId === 'number' && (await saveRelay(env, headerId, msg.chat.id));
+    // The copy is posted as a reply to its header, so it is bound to this customer on screen too.
+    const copied = await tgCall(env, 'copyMessage', {
+      chat_id: env.TELEGRAM_OWNER_CHAT_ID, from_chat_id: msg.chat.id, message_id: msg.message_id,
+      ...(typeof headerId === 'number' ? { reply_parameters: { message_id: headerId, allow_sending_without_reply: true } } : {}),
+    }, fetcher);
     const id = copied.result?.message_id;
     const copyOk = copied.ok && typeof id === 'number' && (await saveRelay(env, id, msg.chat.id));
     return header && copyOk;
@@ -261,7 +267,15 @@ async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof
   await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: sent.ok ? '✅ ส่งถึงลูกค้าแล้ว' : '❌ ส่งไม่สำเร็จ (ลูกค้าอาจบล็อกบอท)' }, fetcher);
 }
 
-const updateMarker = (id: number) => `control/telegram/updates/${id}`;
+/**
+ * Re-sends come within minutes, but Telegram restarts update_id at a random value after a quiet week, so
+ * the claim is scoped to the ISO week: an old marker can never swallow a new update with the same id.
+ */
+export function updateMarker(id: number, nowMs: number): string {
+  const d = new Date(nowMs);
+  const week = Math.floor((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 86_400_000 + 3) / 7);
+  return `control/telegram/updates/w${week}/${id}`;
+}
 
 /** Telegram re-sends an update it did not get a 200 for: handle each update_id once. */
 export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: typeof fetch = fetch, nowMs = Date.now()): Promise<void> {
@@ -269,7 +283,7 @@ export async function handleUpdate(update: TgUpdate, env: TelegramEnv, fetcher: 
     // Atomic claim: only the first request for an update_id gets to write the marker.
     // A write error throws (the route answers 503 and Telegram re-sends); only a failed
     // precondition (null) means the update was already claimed.
-    const claimed = await env.TELEGRAM_BUCKET.put(updateMarker(update.update_id), '', {
+    const claimed = await env.TELEGRAM_BUCKET.put(updateMarker(update.update_id, nowMs), '', {
       httpMetadata: { contentType: 'text/plain' }, onlyIf: { etagDoesNotMatch: '*' },
     });
     if (!claimed) return;
@@ -312,6 +326,8 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
   const chatId = msg.chat.id;
 
   if (env.TELEGRAM_OWNER_CHAT_ID && String(chatId) === env.TELEGRAM_OWNER_CHAT_ID) {
+    // A Reply to a relayed message is always an answer for the customer, even if it starts with "/".
+    if (msg.reply_to_message) return relayToCustomer(env, msg, fetcher);
     const cmd = (msg.text ?? '').trim();
     if (cmd === '/prices' || cmd === '/pricing') return sendOffers(env, chatId, fetcher, nowMs); // preview
     if (cmd.startsWith('/')) {
