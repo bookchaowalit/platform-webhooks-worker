@@ -340,3 +340,11 @@ test('offers check: build offers need a slug id and a name', () => {
   assert.ok(!isOffersDoc({ ...doc, build_offers: [{ ...doc.build_offers[0], name: undefined }] }));
   assert.ok(!isOffersDoc({ ...doc, build_offers: [{ ...doc.build_offers[0], id: 'แพ็กเกจ' }] }));
 });
+
+test('respond: a repeated quote request inside the quiet window gets no auto reply', async () => {
+  const quoting = keyedBucket([`control/line/quoting/${USER}`]);
+  const { fetcher, calls } = fakeFetch();
+  await respond(textEvent('ขอใบเสนอราคาเดิมอีกครั้งครับ'), { LINE_BUCKET: quoting.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(quoting.puts, []);
+});

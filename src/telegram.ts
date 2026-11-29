@@ -315,7 +315,7 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
     await tgCall(env, 'sendMessage', unreachableMessage(chatId), fetcher);
     return;
   }
-  if (isQuote) {
+  if (isQuote && !quoting) {
     const sent = await tgCall(env, 'sendMessage', quoteMessage(chatId, undefined), fetcher);
     if (sent.ok) await mark(env, quotingKey(chatId));
     return;

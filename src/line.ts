@@ -319,8 +319,11 @@ export async function respond(event: LineEvent, env: LineEnv, fetcher: typeof fe
     await reply(env, event.replyToken, doc ? offersMessages(doc, ref) : fallbackOffersMessages(), fetcher);
     return;
   }
+  // Inside the quiet window a repeated quote request is a follow-up for the owner: no auto reply,
+  // and the window is not restarted.
+  if (intent === 'quote' && userId && await within(env, quotingKey(userId), QUOTING_SECONDS, nowMs)) return;
   if (intent === 'quote') {
-    // A quote request always gets an answer and opens a quiet window for the project description.
+    // A quote request gets an answer and opens a quiet window for the project description.
     if ((await reply(env, event.replyToken, quoteMessages(), fetcher)) && userId) {
       await env.LINE_BUCKET?.put(quotingKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
     }

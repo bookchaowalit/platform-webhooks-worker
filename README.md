@@ -161,7 +161,10 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
 Known gaps (Codex review 2026-11-29, recorded rather than fixed):
 - the owner can relay text only (no photos/files); same retention and failed-send gaps as LINE;
 - delivery is at-most-once: the update is claimed before it is handled, so if the Worker dies between the
-  claim and the sends, the re-sent update does nothing (chosen over sending duplicates to customers);
+  claim and the sends, the re-sent update does nothing (chosen over sending duplicates to customers). The
+  same claim means a re-send that arrives while the first attempt is still running is answered 200 at once,
+  so `max_connections=1` keeps order only while Telegram does not time out a request; a strict per-chat
+  order would need a queue or Durable Object;
 - LINE has no `max_connections`, so two webhook requests from one customer can still race on the quiet-window
   marker (a quote request immediately followed by "ราคา" in a separate request); fixing it needs a per-user
   lock such as a Durable Object.

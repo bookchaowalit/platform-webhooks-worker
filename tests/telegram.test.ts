@@ -273,3 +273,10 @@ test('owner /start gets the owner help; owner /prices previews the catalog', asy
   await handleUpdate(textUpdate('/prices', Number(OWNER)), env(), b.fetcher);
   assert.match(String(b.calls[0].body.text), /แพ็กเกจและราคา/);
 });
+
+test('a typed quote request inside the quiet window only reaches the owner', async () => {
+  const b = memBucket([`control/telegram/quoting/${CUSTOMER}`]);
+  const { fetcher, calls } = fakeFetch();
+  await handleUpdate(textUpdate('ขอใบเสนอราคาเดิมอีกครั้งครับ'), env(b.bucket), fetcher);
+  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER]);
+});
