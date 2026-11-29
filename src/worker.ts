@@ -325,7 +325,7 @@ async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextL
     return reject(400, 'invalid_payload');
   }
   if (typeof update?.update_id !== 'number') return reject(400, 'invalid_payload');
-  const chatType = update.message?.chat?.type ?? update.callback_query?.message?.chat?.type;
+  const chatType = (update.message ?? update.edited_message)?.chat?.type ?? update.callback_query?.message?.chat?.type;
   if (chatType !== 'private') return json({ received: true }); // groups/channels: dropped unstored
   await env.TELEGRAM_BUCKET.put(updateKey(update, nowMs), JSON.stringify(update), { httpMetadata: { contentType: 'application/json' } });
   // Handled before the 200 and the webhook is set with max_connections=1, so Telegram sends the next

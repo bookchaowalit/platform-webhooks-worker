@@ -121,7 +121,8 @@ test('owner reply to a relayed message reaches the customer; a stray owner messa
   const { fetcher, calls } = fakeFetch();
   await handleUpdate(textUpdate('ได้ครับ เดี๋ยวส่งใบเสนอราคาให้', Number(OWNER), { reply_to_message: { message_id: 555 } }), env(b.bucket), fetcher);
   assert.deepEqual(calls.map((c) => c.body.chat_id), [CUSTOMER, Number(OWNER)]);
-  assert.equal(calls[0].body.text, 'ได้ครับ เดี๋ยวส่งใบเสนอราคาให้');
+  // copyMessage keeps the owner's links, formatting and attachments
+  assert.deepEqual(calls[0], { method: 'copyMessage', body: { chat_id: CUSTOMER, from_chat_id: Number(OWNER), message_id: 7 } });
   const stray = fakeFetch();
   await handleUpdate(textUpdate('hello', Number(OWNER)), env(b.bucket), stray.fetcher);
   assert.equal(stray.calls.length, 1);
@@ -289,4 +290,13 @@ test('a photo without caption is copied to the owner and is reply-able', async (
   const copy = calls.find((c) => c.method === 'copyMessage');
   assert.deepEqual(copy?.body, { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 55 });
   assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
+});
+
+test('a customer edit reaches the owner marked as edited; no reply to the customer', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch();
+  const u: TgUpdate = { update_id: 99002, edited_message: { message_id: 8, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER }, text: 'งบ 40,000 ครับ' } };
+  await handleUpdate(u, env(b.bucket), fetcher);
+  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.match(String(calls[0].body.text), /✏️ แก้ไขข้อความ/);
 });

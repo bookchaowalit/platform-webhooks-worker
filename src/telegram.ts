@@ -37,6 +37,7 @@ export interface TgMessage {
 export interface TgUpdate {
   update_id: number;
   message?: TgMessage;
+  edited_message?: TgMessage;
   callback_query?: { id: string; from: TgUser; data?: string; message?: { chat: TgChat } };
 }
 
@@ -52,7 +53,7 @@ const quotingKey = (chatId: number) => `control/telegram/quoting/${chatId}`;
 export const relayKey = (ownerMessageId: number) => `control/telegram/relay/${ownerMessageId}`;
 
 export function updateKey(update: TgUpdate, nowMs: number): string {
-  const seconds = update.message?.date;
+  const seconds = (update.message ?? update.edited_message)?.date;
   const d = new Date(typeof seconds === 'number' ? seconds * 1000 : nowMs);
   const day = `${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')}`;
   return `bronze/telegram/${day}/${update.update_id}.json`;
@@ -239,7 +240,7 @@ export const unreachableMessage = (chatId: number): Outgoing => ({
 async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof fetch): Promise<void> {
   const ownerChat = Number(env.TELEGRAM_OWNER_CHAT_ID);
   const replyTo = msg.reply_to_message?.message_id;
-  if (!msg.text || typeof replyTo !== 'number' || !env.TELEGRAM_BUCKET?.get) {
+  if (typeof replyTo !== 'number' || !env.TELEGRAM_BUCKET?.get) {
     await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: 'ส่งไม่ได้: ให้กด Reply ที่ข้อความ 💬 ของลูกค้า แล้วพิมพ์ข้อความ' }, fetcher);
     return;
   }
@@ -248,7 +249,8 @@ async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof
     await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: 'ไม่พบลูกค้าของข้อความนี้ (Reply ได้เฉพาะข้อความ 💬 ที่บอทส่งต่อมา)' }, fetcher);
     return;
   }
-  const sent = await tgCall(env, 'sendMessage', { chat_id: Number(target), text: msg.text }, fetcher);
+  // copyMessage keeps links, formatting, photos and files exactly as the owner sent them.
+  const sent = await tgCall(env, 'copyMessage', { chat_id: Number(target), from_chat_id: ownerChat, message_id: msg.message_id }, fetcher);
   await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: sent.ok ? '✅ ส่งถึงลูกค้าแล้ว' : '❌ ส่งไม่สำเร็จ (ลูกค้าอาจบล็อกบอท)' }, fetcher);
 }
 
@@ -287,6 +289,14 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
       const sent = await tgCall(env, 'sendMessage', quoteMessage(chatId, name), fetcher);
       if (sent.ok) await mark(env, quotingKey(chatId));
     }
+    return;
+  }
+
+  // A customer edited an earlier message (amount, phone, details): show the owner the new version.
+  const edited = update.edited_message;
+  if (edited) {
+    if (edited.chat.type !== 'private' || String(edited.chat.id) === env.TELEGRAM_OWNER_CHAT_ID) return;
+    await relayToOwner(env, edited, '✏️ แก้ไขข้อความ · ', fetcher);
     return;
   }
 

@@ -140,7 +140,7 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
   or the "ดูแพ็กเกจและราคา" button → one message with every offer and an inline keyboard: "ขอใบเสนอราคา"
   first for build work, the deposit link second, SEO plans straight to Stripe. Links carry
   `client_reference_id=tg_<ref>` (`control/telegram/refs/<ref>` → chat id). offers.json down → `/pricing` link.
-- Telegram has no admin inbox, so the bot relays: every customer message (and quote request) is sent to
+- Telegram has no admin inbox, so the bot relays (webhook allowed_updates: message, edited_message, callback_query): every customer message (and quote request) is sent to
   `TELEGRAM_OWNER_CHAT_ID` with the customer's name; the owner presses Reply on that message and the text goes
   back to the customer (`control/telegram/relay/<owner message id>` → customer chat id).
 - The customer gets one acknowledgement a day, none during the 7-day window after a quote request (in that
@@ -159,8 +159,8 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
   `TELEGRAM_OWNER_CHAT_ID` (the owner must send /start to the bot once). Without any of them the route answers 503.
 
 Known gaps (Codex review 2026-11-29, recorded rather than fixed):
-- customer photos/files are copied to the owner (copyMessage), but the owner can reply with text only; same
-  retention and failed-send gaps as LINE;
+- same retention and failed-send gaps as LINE (photos/files go both ways with copyMessage; customer edits reach
+  the owner as "✏️ แก้ไขข้อความ");
 - delivery is at-most-once: the update is claimed before it is handled, so if the Worker dies between the
   claim and the sends, the re-sent update does nothing (chosen over sending duplicates to customers). The
   same claim means a re-send that arrives while the first attempt is still running is answered 200 at once,
