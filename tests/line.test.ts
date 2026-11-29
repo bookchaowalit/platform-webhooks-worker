@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  computeLineSignature, intentOf, LINE_REPLY_URL, offersMessages, respond, withReference,
+  type LineEvent, type OffersDoc,
+} from '../src/line.js';
+import { handleRequest, type Env } from '../src/worker.js';
+
+// Test-only fixtures; not real credentials.
+const channelKey = ['fixture', 'line', 'channel', 'key'].join('-');
+const accessValue = ['fixture', 'line', 'access'].join('-');
+const USER = 'U' + 'a'.repeat(32);
+
+const doc: OffersDoc = {
+  version: 1,
+  pricing_url: 'https://agency.bookchaowalit.com/pricing/',
+  build_offers: [{
+    id: 'line-chatbot-sme-v1', name: 'LINE OA Chatbot', thaiName: 'แชตบอท LINE OA', summary: 'ตอบคำถาม',
+    fromThb: 20000, toThb: 50000, depositThb: 10000, depositUrl: 'https://buy.stripe.com/dep1',
+    maintenanceThb: 3000, maintenanceUrl: 'https://buy.stripe.com/care1',
+  }],
+  seo_plans: [{ id: 'seo-focused-start', name: 'Focused start', detail: 'x', thb: 6900, monthly: false, thbUrl: 'https://buy.stripe.com/seo1' }],
+};
+
+type Call = { url: string; init?: RequestInit };
+function fakeFetch(offers: unknown = doc, replyStatus = 200) {
+  const calls: Call[] = [];
+  const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    calls.push({ url: u, init });
+    if (u === LINE_REPLY_URL) return new Response('{}', { status: replyStatus });
+    return offers === null ? new Response('no', { status: 500 }) : Response.json(offers);
+  }) as typeof fetch;
+  return { fetcher, calls };
+}
+
+function makeBucket(uploaded?: Date) {
+  const puts: string[] = [];
+  return {
+    puts,
+    bucket: {
+      async put(key: string) { puts.push(key); return null; },
+      async head() { return uploaded ? { uploaded } : null; },
+    },
+  };
+}
+
+const textEvent = (t: string): LineEvent => ({
+  type: 'message', replyToken: 'rt-1', source: { type: 'user', userId: USER }, message: { type: 'text', text: t },
+});
+
+test('intent: follow, price words and the offers postback show offers; groups are ignored', () => {
+  assert.equal(intentOf({ type: 'follow', replyToken: 'r', source: { type: 'user', userId: USER } }), 'offers');
+  assert.equal(intentOf(textEvent('ขอดูราคาหน่อยครับ')), 'offers');
+  assert.equal(intentOf(textEvent('Pricing?')), 'offers');
+  assert.equal(intentOf(textEvent('สวัสดีครับ')), 'other');
+  assert.equal(intentOf({ type: 'postback', replyToken: 'r', source: { type: 'user', userId: USER }, postback: { data: 'offers' } }), 'offers');
+  assert.equal(intentOf({ ...textEvent('ราคา'), source: { type: 'group' } }), 'ignore');
+  assert.equal(intentOf({ type: 'unfollow', source: { type: 'user', userId: USER } }), 'ignore');
+});
+
+test('payment links carry client_reference_id=line_<userId> only for a well-formed user id', () => {
+  assert.equal(withReference('https://buy.stripe.com/dep1', USER), `https://buy.stripe.com/dep1?client_reference_id=line_${USER}`);
+  assert.equal(withReference('https://buy.stripe.com/dep1', 'bad id'), 'https://buy.stripe.com/dep1');
+  assert.equal(withReference('https://buy.stripe.com/dep1', undefined), 'https://buy.stripe.com/dep1');
+});
+
+test('offers carousel shows the web prices and links, button labels within LINE limits', () => {
+  const [intro, flex] = offersMessages(doc, USER) as unknown as [{ text: string }, { contents: { contents: unknown[] } }];
+  assert.match(intro.text, /PromptPay/);
+  const json = JSON.stringify(flex);
+  assert.match(json, /฿20,000/);
+  assert.match(json, /฿50,000/);
+  assert.match(json, /จ่ายมัดจำ ฿10,000/);
+  assert.ok(json.includes(`https://buy.stripe.com/dep1?client_reference_id=line_${USER}`));
+  assert.ok(json.includes(`https://buy.stripe.com/seo1?client_reference_id=line_${USER}`));
+  assert.equal(flex.contents.contents.length, 2);
+  for (const m of json.matchAll(/"label":"([^"]*)"/g)) assert.ok([...m[1]].length <= 40, m[1]);
+});
+
+test('respond: a price question replies with the carousel through the reply API', async () => {
+  const { fetcher, calls } = fakeFetch();
+  const { bucket } = makeBucket();
+  await respond(textEvent('ราคาเท่าไหร่'), { HOOKS_BUCKET: bucket, LINE_CHANNEL_SECRET: channelKey, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+  const replyCall = calls.find((c) => c.url === LINE_REPLY_URL);
+  assert.ok(replyCall);
+  assert.equal((replyCall.init?.headers as Record<string, string>).authorization, `Bearer ${accessValue}`);
+  const body = JSON.parse(String(replyCall.init?.body));
+  assert.equal(body.replyToken, 'rt-1');
+  assert.equal(body.messages[1].type, 'flex');
+});
+
+test('respond: offers file down or malformed → plain text link to /pricing', async () => {
+  for (const offers of [null, { version: 1, build_offers: [{ depositUrl: 'https://evil.example/x' }], seo_plans: [] }]) {
+    const { fetcher, calls } = fakeFetch(offers);
+    await respond(textEvent('ราคา'), { HOOKS_BUCKET: makeBucket().bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+    const body = JSON.parse(String(calls.find((c) => c.url === LINE_REPLY_URL)?.init?.body));
+    assert.equal(body.messages.length, 1);
+    assert.match(body.messages[0].text, /agency\.bookchaowalit\.com\/pricing/);
+  }
+});
+
+test('respond: free text is acknowledged once a day per customer', async () => {
+  const now = Date.UTC(2026, 10, 29, 6);
+  const fresh = makeBucket();
+  const a = fakeFetch();
+  await respond(textEvent('สวัสดีครับ อยากทำเว็บ'), { HOOKS_BUCKET: fresh.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, a.fetcher, now);
+  assert.equal(a.calls.filter((c) => c.url === LINE_REPLY_URL).length, 1);
+  assert.deepEqual(fresh.puts, [`control/line/acked/${USER}`]);
+
+  const recent = makeBucket(new Date(now - 60 * 60 * 1000));
+  const b = fakeFetch();
+  await respond(textEvent('ขอบคุณครับ'), { HOOKS_BUCKET: recent.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, b.fetcher, now);
+  assert.equal(b.calls.length, 0);
+
+  const old = makeBucket(new Date(now - 25 * 60 * 60 * 1000));
+  const c = fakeFetch();
+  await respond(textEvent('ขอบคุณครับ'), { HOOKS_BUCKET: old.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, c.fetcher, now);
+  assert.equal(c.calls.length, 1);
+});
+
+test('respond: a failed reply does not set the ack marker', async () => {
+  const { fetcher } = fakeFetch(doc, 400);
+  const b = makeBucket();
+  await respond(textEvent('สวัสดี'), { HOOKS_BUCKET: b.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+  assert.deepEqual(b.puts, []);
+});
+
+// --- route -------------------------------------------------------------------------------------
+
+function lineEnv(extra: Partial<Env> = {}) {
+  const puts: { key: string; value: string }[] = [];
+  const env: Env = {
+    HOOKS_BUCKET: { async put(key, value) { puts.push({ key, value }); return null; } },
+    LINE_CHANNEL_SECRET: channelKey,
+    LINE_CHANNEL_ACCESS_TOKEN: accessValue,
+    ...extra,
+  };
+  return { env, puts };
+}
+
+function linePost(body: string, signature?: string) {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (signature) headers['x-line-signature'] = signature;
+  return new Request('https://hooks.example.com/line', { method: 'POST', headers, body });
+}
+
+test('/line: valid signature stores the raw body in bronze/line and schedules a reply', async () => {
+  const body = JSON.stringify({ destination: 'Uxx', events: [{ ...textEvent('ราคา'), webhookEventId: '01HXYZ', timestamp: Date.UTC(2026, 10, 29) }] });
+  const { env, puts } = lineEnv();
+  const pending: Promise<unknown>[] = [];
+  const res = await handleRequest(linePost(body, await computeLineSignature(channelKey, body)), env, { waitUntil: (p) => { pending.push(p); } });
+  assert.equal(res.status, 200);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].key, 'bronze/line/2026/11/29/01HXYZ.json');
+  assert.equal(puts[0].value, body);
+  assert.equal(pending.length, 1);
+});
+
+test('/line: bad or missing signature → 400, nothing stored', async () => {
+  const body = JSON.stringify({ events: [textEvent('ราคา')] });
+  for (const sig of [undefined, await computeLineSignature('wrong-fixture', body)]) {
+    const { env, puts } = lineEnv();
+    const res = await handleRequest(linePost(body, sig), env, { waitUntil() {} });
+    assert.equal(res.status, 400);
+    assert.equal(puts.length, 0);
+  }
+});
+
+test('/line: console verify (no events) → 200 without a write; unconfigured → 503; GET → 405', async () => {
+  const body = JSON.stringify({ destination: 'Uxx', events: [] });
+  const { env, puts } = lineEnv();
+  const ok = await handleRequest(linePost(body, await computeLineSignature(channelKey, body)), env, { waitUntil() {} });
+  assert.equal(ok.status, 200);
+  assert.equal(puts.length, 0);
+  const off = await handleRequest(linePost(body, 'x'), lineEnv({ LINE_CHANNEL_SECRET: undefined }).env, { waitUntil() {} });
+  assert.equal(off.status, 503);
+  const get = await handleRequest(new Request('https://hooks.example.com/line'), env, { waitUntil() {} });
+  assert.equal(get.status, 405);
+});

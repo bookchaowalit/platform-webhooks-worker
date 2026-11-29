@@ -89,6 +89,28 @@ Credentials (2026-11-29): Kafka user `stripe-relay` (write `commerce.events.v1` 
 `KAFKA_STRIPE_RELAY_*`) and an R2 token `stripe-relay-r2-hooks` scoped to this bucket (Infisical `/stripe-relay`),
 set as `STRIPE_RELAY_*` repo secrets. Tests: `cd relay && uv run pytest`.
 
+## LINE OA sales bot (`/line`)
+
+`src/line.ts` answers the agency LINE OA through the Messaging API webhook
+`https://hooks.bookchaowalit.com/line`:
+
+- Adding the OA, a rich-menu postback `offers`, or a price word (ราคา, แพ็กเกจ, สนใจ, ซื้อ, price …)
+  → a Flex carousel of every offer with its live Stripe Payment Link. Prices and links come from
+  `https://agency.bookchaowalit.com/offers.json` (built from agency-main-web `lib/offers.ts`, edge
+  cache 5 min), so LINE shows exactly what `/pricing` shows. If that file is down or malformed the
+  bot sends a plain link to `/pricing` instead.
+- Each link gets `client_reference_id=line_<userId>`, so a Stripe checkout session can be traced back to
+  the LINE chat. Payment then follows the normal path (stripe-relay → Telegram 💰 → revenue).
+- Other text gets one "we'll answer within 2 business days" reply per customer per day (marker
+  `control/line/acked/<userId>` in R2); the owner answers in the LINE OA chat. Groups and rooms are ignored.
+- Every signed webhook body is stored raw at `bronze/line/YYYY/MM/DD/<webhookEventId>.json`.
+- Secrets (Wrangler): `LINE_CHANNEL_SECRET` (signature check) and `LINE_CHANNEL_ACCESS_TOKEN` (reply API).
+  Without both the route answers 503 `not_configured`. Optional var `LINE_OFFERS_URL`.
+
+Known gaps: no confirmation message is pushed to the customer after payment yet; raw chat text in
+`bronze/line/` has no retention rule yet; no rich-menu image in code (set the menu in LINE OA Manager
+with the action "postback: offers" or the text "ดูราคา").
+
 ## Owner deploy steps
 
 These steps need the owner's Cloudflare and Stripe access. Run them yourself;

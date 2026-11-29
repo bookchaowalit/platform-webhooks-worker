@@ -1,12 +1,14 @@
 // Signed inbound webhook receiver for hooks.bookchaowalit.com.
-// Slice: Stripe only. Raw events land in R2 (bronze) before anything else, then go to the
+// Routes: /stripe and /line (LINE OA sales bot, src/line.ts). Raw Stripe events land in R2 (bronze) before anything else, then go to the
 // hooks-inbound queue (ADR-0008), whose consumer below forwards them with retries and a DLQ.
 
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
+import { lineObjectKey, respond, verifyLineSignature, type LineEvent } from './line.js';
 
 export interface R2BucketLike {
   put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+  head?(key: string): Promise<{ uploaded?: Date } | null>;
 }
 
 export interface QueueLike {
@@ -22,6 +24,9 @@ export interface Env {
   FORWARD_URL?: string;
   FORWARD_TOKEN?: string;
   SENTRY_DSN?: string;
+  LINE_CHANNEL_SECRET?: string;
+  LINE_CHANNEL_ACCESS_TOKEN?: string;
+  LINE_OFFERS_URL?: string;
 }
 
 export interface ExecutionContextLike {
@@ -235,6 +240,31 @@ async function handleStripe(request: Request, env: Env, ctx: ExecutionContextLik
   return json({ received: true });
 }
 
+// LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
+async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
+  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN) return reject(503, 'not_configured');
+  const rawBody = await readLimitedBody(request);
+  if (rawBody === null) return reject(413, 'payload_too_large');
+  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), rawBody, env.LINE_CHANNEL_SECRET))) {
+    return reject(400, 'invalid_signature');
+  }
+  let events: LineEvent[];
+  try {
+    const parsed = JSON.parse(rawBody) as { events?: unknown };
+    if (!Array.isArray(parsed?.events)) return reject(400, 'invalid_payload');
+    events = parsed.events as LineEvent[];
+  } catch {
+    return reject(400, 'invalid_payload');
+  }
+  // The console's "Verify" button sends no events: answer 200 and store nothing.
+  if (events.length === 0) return json({ received: true });
+  await env.HOOKS_BUCKET.put(await lineObjectKey(events, rawBody, nowMs), rawBody, {
+    httpMetadata: { contentType: 'application/json' },
+  });
+  for (const event of events) ctx.waitUntil(respond(event, env));
+  return json({ received: true });
+}
+
 // A parked event means a failed forward: answer 503 so the uptime Worker alerts on Telegram.
 async function handleHealth(env: Env): Promise<Response> {
   if (!env.HOOKS_DLQ?.metrics) return json({ ok: true });
@@ -254,6 +284,10 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
   if (pathname === '/stripe') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     return handleStripe(request, env, ctx, nowSeconds);
+  }
+  if (pathname === '/line') {
+    if (request.method !== 'POST') return reject(405, 'method_not_allowed');
+    return handleLine(request, env, ctx);
   }
   return reject(404, 'not_found');
 }
