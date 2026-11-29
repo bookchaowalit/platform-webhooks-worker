@@ -112,7 +112,8 @@ test('certificate cache: only verified chains, bounded; a rejected chain is neve
   assert.equal(certCacheSize(), CERT_CACHE_MAX);
   const huge = signed(envelope({ type: 'LaunchRequest' }));
   huge.headers.set('SignatureCertChainUrl', 'https://s3.amazonaws.com/echo.api/huge.pem');
-  const bigFetcher = (async () => new Response('x'.repeat(70_000))) as unknown as typeof fetch;
+  // No Content-Length (a stream): the byte count while reading stops it.
+  const bigFetcher = (async () => new Response(new ReadableStream({ start(c) { for (let i = 0; i < 70; i++) c.enqueue(new Uint8Array(1024)); c.close(); } }))) as unknown as typeof fetch;
   assert.deepEqual(await (await handleAlexaBody(huge.headers, huge.body, { ALEXA_SKILL_ID: SKILL }, bigFetcher, now, trusted)).json(), { error: 'cert_fetch' });
   clearCertCache();
 });
@@ -125,8 +126,9 @@ test('an expired intermediate fails the chain even when the leaf is in date', ()
   ssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'leaf2.key', '-out', 'leaf2.csr', '-subj', '/CN=echo-api.amazon.com');
   ssl('x509', '-req', '-in', 'leaf2.csr', '-CA', 'mid.crt', '-CAkey', 'mid.key', '-CAcreateserial', '-out', 'leaf2.crt', '-days', '3650', '-extfile', 'san.ext');
   const chain = splitPem(['leaf2.crt', 'mid.crt', 'ca.crt'].map((f) => readFileSync(join(dir, f), 'utf8')).join(''));
-  assert.equal(checkChain(chain, now, trusted), null);
-  assert.equal(checkChain(chain, now + 2 * 86_400_000, trusted), 'certificate_expired');
+  const t = Date.now() + 1_000; // these certificates were made a moment ago, after the module's `now`
+  assert.equal(checkChain(chain, t, trusted), null);
+  assert.equal(checkChain(chain, t + 2 * 86_400_000, trusted), 'certificate_expired');
 });
 
 test('a genuine signed request gets an answer; tampering, wrong skill, stale time and bad signatures get 400', async () => {
@@ -188,6 +190,9 @@ test('SEO plans pay directly; monthly ones say so; spoken names match without re
   assert.equal(ask.response.outputSpeech!.text, 'Did you mean Business Website + Automation or Custom Business Automation?');
   assert.equal(ask.response.card, undefined);
   assert.equal(findOffer(ambiguous, { value: 'custom business automation' })?.offer.id, 'custom-automation-v1');
+  // Even when Alexa resolves "automation" to one id, the word fits two packages: still ask.
+  const resolvedAuto = { value: 'automation', resolutions: { resolutionsPerAuthority: [{ status: { code: 'ER_SUCCESS_MATCH' }, values: [{ value: { id: 'custom-automation-v1' } }] }] } };
+  assert.equal(findOffer(ambiguous, resolvedAuto), null);
   const unknown = alexaReply({ request: { type: 'IntentRequest', intent: { name: 'OfferPriceIntent', slots: { OfferName: { value: 'spaceship' } } } } }, doc)!;
   assert.equal(unknown.response.shouldEndSession, false);
 });

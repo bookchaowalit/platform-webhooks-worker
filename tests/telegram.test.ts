@@ -331,6 +331,22 @@ test('a re-send across any day/week boundary is skipped; a recycled update_id da
   assert.ok(calls.length > first);
 });
 
+test('an edit that cannot reach the owner tells the customer to email', async () => {
+  const b = memBucket();
+  const failing = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const method = String(input).split('/').pop();
+    return Response.json({ ok: false, description: `${method} refused`, body: init?.body ? 'x' : '' });
+  }) as typeof fetch;
+  const sent: string[] = [];
+  const spy = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    sent.push(`${String(input).split('/').pop()}:${JSON.parse(String(init?.body ?? '{}')).chat_id}`);
+    return failing(input, init);
+  }) as typeof fetch;
+  const u: TgUpdate = { update_id: 99003, edited_message: { message_id: 9, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER }, text: 'เบอร์ใหม่ 08x' } };
+  await handleUpdate(u, env(b.bucket), spy);
+  assert.equal(sent.at(-1), `sendMessage:${CUSTOMER}`);
+});
+
 test('an owner Reply starting with "/" still reaches the customer', async () => {
   const b = memBucket();
   b.store.set(relayKey(OWNER, 555), String(CUSTOMER));

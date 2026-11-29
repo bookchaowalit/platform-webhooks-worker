@@ -326,7 +326,8 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
   const edited = update.edited_message;
   if (edited) {
     if (edited.chat.type !== 'private' || String(edited.chat.id) === env.TELEGRAM_OWNER_CHAT_ID) return;
-    await relayToOwner(env, edited, '✏️ แก้ไขข้อความ · ', fetcher);
+    // No ack on success (the customer already had one); if the owner cannot get the new version, say so.
+    if (!(await relayToOwner(env, edited, '✏️ แก้ไขข้อความ · ', fetcher))) await tgCall(env, 'sendMessage', unreachableMessage(edited.chat.id), fetcher);
     return;
   }
 

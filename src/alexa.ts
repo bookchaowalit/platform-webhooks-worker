@@ -93,11 +93,29 @@ export const certCacheSize = () => certCache.size;
 async function fetchCerts(url: string, fetcher: typeof fetch): Promise<X509Certificate[] | null> {
   const res = await fetcher(url, { signal: AbortSignal.timeout(5_000) });
   if (!res.ok) return null;
-  const declared = Number(res.headers.get('content-length') ?? '0');
-  if (declared > CERT_MAX_BYTES) return null;
-  const text = await res.text();
-  if (text.length > CERT_MAX_BYTES) return null;
-  return splitPem(text);
+  if (Number(res.headers.get('content-length') ?? '0') > CERT_MAX_BYTES) return null;
+  // Count bytes while reading and stop at the cap: Content-Length may be missing or wrong.
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > CERT_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+  }
+  return splitPem(new TextDecoder().decode(bytes));
 }
 
 function remember(url: string, certs: X509Certificate[], nowMs: number) {
@@ -178,6 +196,8 @@ const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 /** The offer a slot names: Alexa's resolved id first, then a loose match on the spoken words. */
 export function findOffer(doc: OffersDoc, slot: Slot | undefined) {
   const all = [...doc.build_offers.map((o) => ({ kind: 'build' as const, offer: o })), ...doc.seo_plans.map((p) => ({ kind: 'seo' as const, offer: p }))];
+  // Words that name several packages ("automation") never pick one, even when Alexa resolved a synonym.
+  if (candidates(doc, slot).length > 1) return null;
   const resolved = slot?.resolutions?.resolutionsPerAuthority?.find((a) => a.status?.code === 'ER_SUCCESS_MATCH')?.values?.[0]?.value.id;
   if (resolved) {
     const hit = all.find((x) => x.offer.id === resolved);

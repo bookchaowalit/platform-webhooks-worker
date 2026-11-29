@@ -229,7 +229,7 @@ Every request is verified as Amazon requires for a self-hosted endpoint:
 - `SignatureCertChainUrl` is https on `s3.amazonaws.com` under `/echo.api/`.
 - The certificate chain is in date (every certificate up to the trusted key) and the leaf SAN is
   `echo-api.amazon.com`. The chain URL has no query, fragment or user info. Only verified chains are cached,
-  at most 4 of them, and a chain file over 64 KB is refused. Each certificate must be signed by
+  at most 4 of them, and a chain file over 64 KB is refused (bytes are counted while reading). Each certificate must be signed by
   the next, up to a pinned Amazon Root CA 1–4 / Starfield G2 key (SPKI SHA-256 in `TRUSTED_ROOT_SPKI`).
 - `Signature-256` must verify over the raw body.
 - The request timestamp must be within 150 s, and the application id must equal `ALEXA_SKILL_ID`.
@@ -253,7 +253,7 @@ Owner setup (once):
    (run it with `/cloudflare` credentials too).
 5. Test in the console's Test tab ("Development"), then submit for certification to publish.
 
-Words that fit more than one package (for example "automation") get "Did you mean ...?" instead of a guess.
+Words that fit more than one package (for example "automation") get "Did you mean ...?" instead of a guess, even when Alexa resolved a synonym.
 
 Known gaps:
 - English only.
