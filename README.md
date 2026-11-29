@@ -94,11 +94,16 @@ set as `STRIPE_RELAY_*` repo secrets. Tests: `cd relay && uv run pytest`.
 `src/line.ts` answers the agency LINE OA through the Messaging API webhook
 `https://hooks.bookchaowalit.com/line`:
 
-- Adding the OA, a rich-menu postback `offers`, or a price word (ราคา, แพ็กเกจ, สนใจ, ซื้อ, price …)
+- Adding the OA, a rich-menu postback `offers`, or an explicit price question (ราคา, แพ็กเกจ, เท่าไหร่,
+  ค่าบริการ, price, how much …; never ซื้อ / สั่ง / มัดจำ, which appear in project descriptions)
   → a Flex carousel of every offer. Build offers lead with "ขอใบเสนอราคา" (the terms say the deposit is
   paid after the quote is agreed) and keep the live deposit link as a secondary "ตกลงใบเสนอราคาแล้ว" button;
-  SEO plans are fixed-price and link straight to Stripe. After-sale messages (โอนแล้ว, คืนเงิน, ใบเสร็จ,
-  refund …) never get a payment link; they get the acknowledgement and wait for the owner. Prices and links come from
+  SEO plans are fixed-price and link straight to Stripe (one-off: card / PromptPay, monthly: card only).
+  After-sale messages ("โอนมัดจำเรียบร้อยแล้ว", "ซื้อไปแล้ว…", คืนเงิน, ใบเสร็จ, refund …) never get a payment
+  link; they get the acknowledgement and wait for the owner.
+- "ขอใบเสนอราคา" gets a reply asking for the project details and opens a 7-day quiet window
+  (`control/line/quoting/<userId>`): text in that window gets no catalog and no auto reply, the owner answers;
+  the rich-menu postback still shows the catalog. Prices and links come from
   `https://agency.bookchaowalit.com/offers.json` (built from agency-main-web `lib/offers.ts`, edge
   cache 5 min), so LINE shows exactly what `/pricing` shows. If that file is down or malformed the
   bot sends a plain link to `/pricing` instead.
@@ -109,7 +114,7 @@ set as `STRIPE_RELAY_*` repo secrets. Tests: `cd relay && uv run pytest`.
 - Other text gets one "we'll answer within 2 business days" reply per customer per day (marker
   `control/line/acked/<userId>` in R2); the owner answers in the LINE OA chat. Groups and rooms are ignored.
 - Each one-to-one event of a signed webhook is stored on its own at `bronze/line/YYYY/MM/DD/<webhookEventId>.json`
-  in the separate R2 bucket `solo-empire-line` (binding `LINE_BUCKET`), never in `solo-empire-hooks`, so the
+  in the separate R2 bucket `solo-empire-line` (binding `LINE_BUCKET`, written in parallel before the 200), never in `solo-empire-hooks`, so the
   stripe-relay token cannot read chats. Group and room events are dropped unstored. The body is capped at
   256 KiB while streaming, and the signature is checked on the raw bytes.
 - Secrets (Wrangler): `LINE_CHANNEL_SECRET` (signature check) and `LINE_CHANNEL_ACCESS_TOKEN` (reply API).

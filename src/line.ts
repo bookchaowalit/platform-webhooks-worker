@@ -96,13 +96,15 @@ export async function verifyLineSignature(header: string | null, rawBody: string
 
 // --- what the customer asked for ---------------------------------------------------------------
 
-const PRICE_WORDS = ['ราคา', 'แพ็กเกจ', 'แพคเกจ', 'แพ็คเกจ', 'ค่าใช้จ่าย', 'เท่าไหร่', 'เท่าไร', 'สนใจ', 'ซื้อ', 'สั่ง',
-  'จ่าย', 'มัดจำ', 'บริการ', 'price', 'pricing', 'package', 'buy', 'offer'];
-
-// After-sale messages ("โอนแล้ว", "ขอคืนเงิน") must reach a person, not get a fresh payment link.
-const AFTER_SALE_WORDS = ['จ่ายแล้ว', 'โอนแล้ว', 'ชำระแล้ว', 'คืนเงิน', 'ยกเลิก', 'ใบเสร็จ', 'สลิป', 'paid', 'refund',
-  'receipt', 'cancel'];
+// The catalog (with payment links) is sent only for an explicit price question, the follow event or the
+// rich-menu postback. Words like ซื้อ / สั่ง / มัดจำ appear just as often in project descriptions and
+// after-sale messages, so they never trigger it.
+const PRICE_ASK = /(ราคา|แพ็?[กค]เกจ|แพคเกจ|เท่าไ[หร]|ค่าบริการ|price|pricing|packages?\b|how much)/i;
+// "โอนมัดจำเรียบร้อยแล้ว", "ซื้อไปแล้วแต่ยังไม่ได้รับงาน", "ขอคืนเงิน": a person answers these.
+const AFTER_SALE = /((จ่าย|โอน|ชำระ|ซื้อ|สั่ง).{0,30}(แล้ว|เรียบร้อย))|คืนเงิน|ยกเลิก|ใบเสร็จ|ใบกำกับ|สลิป|\b(paid|refund|receipt|invoice|cancel)/i;
 export const QUOTE_PREFIX = 'ขอใบเสนอราคา';
+/** After a quote request, free text is the project description: no catalog, no auto replies, for this long. */
+export const QUOTING_SECONDS = 7 * 24 * 60 * 60;
 
 export type Intent = 'offers' | 'quote' | 'other' | 'ignore';
 
@@ -112,10 +114,10 @@ export function intentOf(event: LineEvent): Intent {
   if (event.type === 'postback') return event.postback?.data === 'offers' ? 'offers' : 'other';
   if (event.type !== 'message') return 'ignore';
   if (event.message?.type !== 'text') return 'other';
-  const text = (event.message.text ?? '').trim().toLowerCase();
+  const text = (event.message.text ?? '').trim();
   if (text.startsWith(QUOTE_PREFIX)) return 'quote';
-  if (AFTER_SALE_WORDS.some((w) => text.includes(w))) return 'other';
-  return PRICE_WORDS.some((w) => text.includes(w)) ? 'offers' : 'other';
+  if (AFTER_SALE.test(text)) return 'other';
+  return PRICE_ASK.test(text) ? 'offers' : 'other';
 }
 
 // --- messages ----------------------------------------------------------------------------------
@@ -177,7 +179,7 @@ function seoBubble(plans: SeoPlan[], ref: string | undefined, pricing: string) {
       type: 'box', layout: 'vertical', spacing: 'sm',
       contents: [
         text('รายงาน SEO จาก Search Console', 'md', { weight: 'bold' }),
-        ...plans.map((p) => text(`${p.name}: ${formatThb(p.thb)}${p.monthly ? ' / เดือน' : ''}`, 'sm')),
+        ...plans.map((p) => text(`${p.name}: ${formatThb(p.thb)}${p.monthly ? ' / เดือน (บัตรเท่านั้น)' : ' (บัตร / PromptPay)'}`, 'sm')),
       ],
     },
     footer: {
@@ -203,7 +205,7 @@ export function offersMessages(doc: OffersDoc, ref: string | undefined) {
   if (bubbles.length === 0 || bubbles.length > 12
       || encoder.encode(JSON.stringify(bubbles)).byteLength > MAX_CAROUSEL_BYTES) return fallbackOffersMessages();
   return [
-    { type: 'text', text: 'แพ็กเกจและราคาครับ 👇\nงานระบบ: กด "ขอใบเสนอราคา" แล้วเล่างานที่อยากได้ ทีมงานจะคุยขอบเขตและส่งใบเสนอราคาในแชตนี้ภายใน 2 วันทำการ มัดจำ 50% จ่ายหลังตกลงใบเสนอราคาแล้ว\nรายงาน SEO: ราคาคงที่ จ่ายได้ทันที (บัตร / PromptPay)' },
+    { type: 'text', text: 'แพ็กเกจและราคาครับ 👇\nงานระบบ: กด "ขอใบเสนอราคา" แล้วเล่างานที่อยากได้ ทีมงานจะคุยขอบเขตและส่งใบเสนอราคาในแชตนี้ภายใน 2 วันทำการ มัดจำ 50% จ่ายหลังตกลงใบเสนอราคาแล้ว\nรายงาน SEO: ราคาคงที่ จ่ายได้ทันที (แบบครั้งเดียว: บัตร / PromptPay · แบบรายเดือน: บัตรเท่านั้น)' },
     { type: 'flex', altText: 'แพ็กเกจและราคา', contents: { type: 'carousel', contents: bubbles } },
   ];
 }
@@ -275,23 +277,26 @@ async function reply(env: LineEnv, replyToken: string, messages: unknown[], fetc
 }
 
 const ackKey = (userId: string) => `control/line/acked/${userId}`;
+const quotingKey = (userId: string) => `control/line/quoting/${userId}`;
 
-/** Acknowledge free text at most once a day per customer, so a live conversation is not spammed. */
-async function shouldAck(env: LineEnv, userId: string | undefined, nowMs: number): Promise<boolean> {
-  if (!userId || !env.LINE_BUCKET?.head) return true;
+async function within(env: LineEnv, key: string, seconds: number, nowMs: number): Promise<boolean> {
+  if (!env.LINE_BUCKET?.head) return false;
   try {
-    const marker = await env.LINE_BUCKET?.head(ackKey(userId));
-    if (marker?.uploaded && nowMs - marker.uploaded.getTime() < ACK_EVERY_SECONDS * 1000) return false;
+    const marker = await env.LINE_BUCKET.head(key);
+    return !!marker?.uploaded && nowMs - marker.uploaded.getTime() < seconds * 1000;
   } catch {
-    return true;
+    return false;
   }
-  return true;
 }
 
 export async function respond(event: LineEvent, env: LineEnv, fetcher: typeof fetch = fetch, nowMs = Date.now()): Promise<void> {
   const intent = intentOf(event);
   if (intent === 'ignore' || !event.replyToken) return;
   const userId = event.source?.userId;
+  // While a quote is being discussed, text that mentions prices goes to the owner too; only the
+  // rich-menu postback or a new follow still shows the catalog.
+  if (intent === 'offers' && event.type === 'message' && userId
+      && await within(env, quotingKey(userId), QUOTING_SECONDS, nowMs)) return;
   if (intent === 'offers') {
     const doc = await loadOffers(env, fetcher);
     let ref: string | undefined;
@@ -309,13 +314,14 @@ export async function respond(event: LineEvent, env: LineEnv, fetcher: typeof fe
     return;
   }
   if (intent === 'quote') {
-    // A quote request always gets an answer; it also counts as today's acknowledgement.
+    // A quote request always gets an answer and opens a quiet window for the project description.
     if ((await reply(env, event.replyToken, quoteMessages(), fetcher)) && userId) {
-      await env.LINE_BUCKET?.put(ackKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
+      await env.LINE_BUCKET?.put(quotingKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
     }
     return;
   }
-  if (!(await shouldAck(env, userId, nowMs))) return;
+  if (userId && await within(env, quotingKey(userId), QUOTING_SECONDS, nowMs)) return; // the owner is on it
+  if (userId && await within(env, ackKey(userId), ACK_EVERY_SECONDS, nowMs)) return;
   if ((await reply(env, event.replyToken, ackMessages(), fetcher)) && userId) {
     await env.LINE_BUCKET?.put(ackKey(userId), '', { httpMetadata: { contentType: 'text/plain' } }).catch(() => undefined);
   }

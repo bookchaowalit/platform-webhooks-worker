@@ -283,8 +283,10 @@ async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike,
   // The console's "Verify" button sends no events: answer 200 and store nothing.
   const direct = events.filter((e) => e?.source?.type === 'user');
   const bucket = env.LINE_BUCKET;
-  for (const event of direct) {
-    await bucket.put(await lineEventKey(event, nowMs), JSON.stringify(event), { httpMetadata: { contentType: 'application/json' } });
+  // LINE gives the webhook ~2 s: write the events in parallel (at most 10 at a time), all before the 200.
+  for (let i = 0; i < direct.length; i += 10) {
+    await Promise.all(direct.slice(i, i + 10).map(async (event) =>
+      bucket.put(await lineEventKey(event, nowMs), JSON.stringify(event), { httpMetadata: { contentType: 'application/json' } })));
   }
   for (const event of direct) ctx.waitUntil(respond(event, env));
   return json({ received: true });

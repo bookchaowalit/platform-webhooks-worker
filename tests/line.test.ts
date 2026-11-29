@@ -60,7 +60,9 @@ test('intent: follow, price words and the offers postback show offers; groups ar
 });
 
 test('intent: after-sale messages go to a person, not to a new payment link; quote requests are their own intent', () => {
-  for (const t of ['จ่ายแล้วครับ', 'โอนแล้วนะคะ', 'ขอคืนเงินมัดจำ', 'ขอใบเสร็จค่าบริการ', 'I paid already', 'refund please']) {
+  for (const t of ['จ่ายแล้วครับ', 'โอนแล้วนะคะ', 'ขอคืนเงินมัดจำ', 'ขอใบเสร็จค่าบริการ', 'I paid already', 'refund please',
+    'โอนมัดจำเรียบร้อยแล้วครับ', 'ซื้อไปแล้วแต่ยังไม่ได้รับงาน', 'จ่ายค่าแพ็กเกจไปแล้วครับ',
+    'ร้านผมขายเสื้อ อยากให้ลูกค้าสั่งซื้อผ่าน LINE', 'สนใจทำเว็บครับ']) {
     assert.equal(intentOf(textEvent(t)), 'other', t);
   }
   assert.equal(intentOf(textEvent('ขอใบเสนอราคา: แชตบอท LINE OA')), 'quote');
@@ -152,9 +154,10 @@ test('respond: free text is acknowledged once a day per customer', async () => {
   await respond(textEvent('ขอบคุณครับ'), { LINE_BUCKET: recent.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, b.fetcher, now);
   assert.equal(b.calls.length, 0);
 
-  const old = makeBucket(new Date(now - 25 * 60 * 60 * 1000));
+  // Only the ack marker exists, from 25 h ago (no quote in progress).
+  const old = { async put() { return null; }, async head(key: string) { return key === `control/line/acked/${USER}` ? { uploaded: new Date(now - 25 * 60 * 60 * 1000) } : null; } };
   const c = fakeFetch();
-  await respond(textEvent('ขอบคุณครับ'), { LINE_BUCKET: old.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, c.fetcher, now);
+  await respond(textEvent('ขอบคุณครับ'), { LINE_BUCKET: old, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, c.fetcher, now);
   assert.equal(c.calls.length, 1);
 });
 
@@ -171,6 +174,46 @@ test('respond: no LINE bucket → links go out without a chat reference', async 
   const { fetcher, calls } = fakeFetch();
   await respond(textEvent('ราคา'), { LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
   assert.ok(!String(calls.find((c) => c.url === LINE_REPLY_URL)?.init?.body).includes('client_reference_id'));
+});
+
+function keyedBucket(recentKeys: string[]) {
+  const puts: string[] = [];
+  return {
+    puts,
+    bucket: {
+      async put(key: string) { puts.push(key); return null; },
+      async head(key: string) { return recentKeys.includes(key) ? { uploaded: new Date() } : null; },
+    },
+  };
+}
+
+test('respond: during a quote discussion text gets no catalog and no auto reply; the menu postback still works', async () => {
+  const quoting = keyedBucket([`control/line/quoting/${USER}`]);
+  for (const t of ['ร้านผมขายเสื้อ อยากให้ลูกค้าสั่งซื้อผ่าน LINE', 'ราคาประมาณเท่าไหร่ครับ']) {
+    const { fetcher, calls } = fakeFetch();
+    await respond(textEvent(t), { LINE_BUCKET: quoting.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+    assert.equal(calls.length, 0, t);
+  }
+  const { fetcher, calls } = fakeFetch();
+  await respond({ type: 'postback', replyToken: 'rt-9', source: { type: 'user', userId: USER }, postback: { data: 'offers' } },
+    { LINE_BUCKET: quoting.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+  assert.equal(calls.filter((c) => c.url === LINE_REPLY_URL).length, 1);
+});
+
+test('respond: a quote request opens the quiet window', async () => {
+  const b = keyedBucket([]);
+  const { fetcher } = fakeFetch();
+  await respond(textEvent('ขอใบเสนอราคา: แชตบอท LINE OA'), { LINE_BUCKET: b.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
+  assert.deepEqual(b.puts, [`control/line/quoting/${USER}`]);
+});
+
+test('SEO copy: monthly plans say card only, one-off says card / PromptPay', () => {
+  const monthly = { ...doc.seo_plans[0], id: 'm', name: 'Monthly report', monthly: true, thbUrl: 'https://buy.stripe.com/seo2' };
+  const msgs = offersMessages({ ...doc, seo_plans: [doc.seo_plans[0], monthly] }, REF) as unknown as [{ text: string }, unknown];
+  const json = JSON.stringify(msgs[1]);
+  assert.match(json, /Focused start: ฿6,900 \(บัตร \/ PromptPay\)/);
+  assert.match(json, /Monthly report: ฿6,900 \/ เดือน \(บัตรเท่านั้น\)/);
+  assert.match(msgs[0].text, /รายเดือน: บัตรเท่านั้น/);
 });
 
 test('respond: a failed reply does not set the ack marker', async () => {
