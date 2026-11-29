@@ -166,7 +166,7 @@ test('respond: free text is acknowledged once a day per customer', async () => {
 
 test('respond: a quote request always gets the quote reply, even right after an ack', async () => {
   const { fetcher, calls } = fakeFetch();
-  const recent = makeBucket(new Date());
+  const recent = keyedBucket([`control/line/acked/${USER}`]); // acknowledged today, no quote yet
   await respond(textEvent('ขอใบเสนอราคา: แชตบอท LINE OA'), { LINE_BUCKET: recent.bucket, LINE_CHANNEL_ACCESS_TOKEN: accessValue }, fetcher);
   const body = JSON.parse(String(calls.find((c) => c.url === LINE_REPLY_URL)?.init?.body));
   assert.match(body.messages[0].text, /ใบเสนอราคา/);
