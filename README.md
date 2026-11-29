@@ -140,9 +140,9 @@ notifier bots) through the webhook `https://hooks.bookchaowalit.com/telegram`:
   or the "ดูแพ็กเกจและราคา" button → one message with every offer and an inline keyboard: "ขอใบเสนอราคา"
   first for build work, the deposit link second, SEO plans straight to Stripe. Links carry
   `client_reference_id=tg_<ref>` (`control/telegram/refs/<ref>` → chat id). offers.json down → `/pricing` link.
-- Telegram has no admin inbox, so the bot relays (webhook allowed_updates: message, edited_message, callback_query): every customer message (and quote request) is sent to
-  `TELEGRAM_OWNER_CHAT_ID` with the customer's name; the owner presses Reply on that message and the text goes
-  back to the customer (`control/telegram/relay/<owner message id>` → customer chat id).
+- Telegram has no admin inbox, so the bot relays (webhook allowed_updates: message, edited_message, callback_query): every customer message is copied whole
+  (copyMessage: links, formatting, photos, files) to `TELEGRAM_OWNER_CHAT_ID` under a header with the customer's name; the owner presses Reply on that message and the text goes
+  back to the customer (`control/telegram/relay/<owner chat id>/<owner message id>` → customer chat id).
 - The customer gets one acknowledgement a day, none during the 7-day window after a quote request (in that
   window a typed price word also goes to the owner; `/prices` and the button still show the catalog).
 - Long customer messages reach the owner in parts under Telegram's 4,096-character cap, each reply-able. If the

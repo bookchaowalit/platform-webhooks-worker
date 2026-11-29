@@ -50,7 +50,8 @@ export const tgRefKey = (ref: string) => `control/telegram/refs/${ref}`;
 const ackKey = (chatId: number) => `control/telegram/acked/${chatId}`;
 const quotingKey = (chatId: number) => `control/telegram/quoting/${chatId}`;
 /** owner-side relayed message id → customer chat id, so a reply finds its way back. */
-export const relayKey = (ownerMessageId: number) => `control/telegram/relay/${ownerMessageId}`;
+// Telegram message ids are only unique within a chat, so the key carries the owner chat too.
+export const relayKey = (ownerChatId: string, ownerMessageId: number) => `control/telegram/relay/${ownerChatId}/${ownerMessageId}`;
 
 export function updateKey(update: TgUpdate, nowMs: number): string {
   const seconds = (update.message ?? update.edited_message)?.date;
@@ -190,28 +191,34 @@ export function chunks(text: string, size = RELAY_CHUNK): string[] {
   return out.length ? out : [''];
 }
 
-/** Forward a customer's message to the owner (split if long) and remember where replies should go. */
+/**
+ * Forward a customer's message to the owner and remember where replies should go. A real message is
+ * copied as it is (copyMessage keeps links, formatting, photos and files) under a short header naming
+ * the customer; a synthetic one (the quote button) is sent as text, split under Telegram's limit.
+ */
 async function relayToOwner(env: TelegramEnv, msg: TgMessage, note: string, fetcher: typeof fetch): Promise<boolean> {
   if (!env.TELEGRAM_OWNER_CHAT_ID) return false;
-  const hasMedia = msg.text === undefined && msg.message_id > 0;
-  const body = msg.text ?? msg.caption ?? '(รูป / ไฟล์ / สติกเกอร์ ส่งต่อให้ด้านล่าง)';
-  const parts = chunks(body);
-  let delivered = true;
-  // Photos, files and stickers: copy the original into the owner chat as well, reply-able like text.
-  if (hasMedia) {
-    const copied = await tgCall(env, 'copyMessage', { chat_id: env.TELEGRAM_OWNER_CHAT_ID, from_chat_id: msg.chat.id, message_id: msg.message_id }, fetcher);
-    const id = copied.result?.message_id;
-    if (!copied.ok || typeof id !== 'number' || !(await saveRelay(env, id, msg.chat.id))) delivered = false;
-  }
-  for (const [i, part] of parts.entries()) {
-    const page = parts.length > 1 ? ` [${i + 1}/${parts.length}]` : '';
-    const sent = await tgCall(env, 'sendMessage', {
-      chat_id: env.TELEGRAM_OWNER_CHAT_ID,
-      text: `💬 ${note}${customerLabel(msg.from, msg.chat.id)}${page}\n\n${part}\n\n↩️ ตอบกลับข้อความนี้ (Reply) เพื่อส่งถึงลูกค้า`,
-    }, fetcher);
+  const label = `💬 ${note}${customerLabel(msg.from, msg.chat.id)}`;
+  const sendText = async (text: string) => {
+    const sent = await tgCall(env, 'sendMessage', { chat_id: env.TELEGRAM_OWNER_CHAT_ID, text }, fetcher);
     const id = sent.result?.message_id;
     // Without the mapping the owner's Reply cannot reach the customer, so it must be written.
-    if (!sent.ok || typeof id !== 'number' || !(await saveRelay(env, id, msg.chat.id))) delivered = false;
+    return sent.ok && typeof id === 'number' && (await saveRelay(env, id, msg.chat.id));
+  };
+
+  if (msg.message_id > 0) {
+    const header = await sendText(`${label}\n↩️ กด Reply ที่ข้อความนี้หรือข้อความถัดไปเพื่อตอบลูกค้า`);
+    const copied = await tgCall(env, 'copyMessage', { chat_id: env.TELEGRAM_OWNER_CHAT_ID, from_chat_id: msg.chat.id, message_id: msg.message_id }, fetcher);
+    const id = copied.result?.message_id;
+    const copyOk = copied.ok && typeof id === 'number' && (await saveRelay(env, id, msg.chat.id));
+    return header && copyOk;
+  }
+
+  const parts = chunks(msg.text ?? '');
+  let delivered = true;
+  for (const [i, part] of parts.entries()) {
+    const page = parts.length > 1 ? ` [${i + 1}/${parts.length}]` : '';
+    if (!(await sendText(`${label}${page}\n\n${part}\n\n↩️ ตอบกลับข้อความนี้ (Reply) เพื่อส่งถึงลูกค้า`))) delivered = false;
   }
   return delivered;
 }
@@ -220,7 +227,7 @@ async function saveRelay(env: TelegramEnv, ownerMessageId: number, customerChatI
   if (!env.TELEGRAM_BUCKET) return false;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      await env.TELEGRAM_BUCKET.put(relayKey(ownerMessageId), String(customerChatId), { httpMetadata: { contentType: 'text/plain' } });
+      await env.TELEGRAM_BUCKET.put(relayKey(env.TELEGRAM_OWNER_CHAT_ID ?? '', ownerMessageId), String(customerChatId), { httpMetadata: { contentType: 'text/plain' } });
       return true;
     } catch {
       // retry
@@ -244,7 +251,7 @@ async function relayToCustomer(env: TelegramEnv, msg: TgMessage, fetcher: typeof
     await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: 'ส่งไม่ได้: ให้กด Reply ที่ข้อความ 💬 ของลูกค้า แล้วพิมพ์ข้อความ' }, fetcher);
     return;
   }
-  const target = await env.TELEGRAM_BUCKET.get(relayKey(replyTo)).then((o) => o?.text()).catch(() => undefined);
+  const target = await env.TELEGRAM_BUCKET.get(relayKey(env.TELEGRAM_OWNER_CHAT_ID ?? '', replyTo)).then((o) => o?.text()).catch(() => undefined);
   if (!target || !/^-?\d+$/.test(target)) {
     await tgCall(env, 'sendMessage', { chat_id: ownerChat, text: 'ไม่พบลูกค้าของข้อความนี้ (Reply ได้เฉพาะข้อความ 💬 ที่บอทส่งต่อมา)' }, fetcher);
     return;

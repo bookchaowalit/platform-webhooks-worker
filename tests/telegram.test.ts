@@ -94,12 +94,12 @@ test('free text goes to the owner and gets one ack; a second message the same da
   const b = memBucket();
   const first = fakeFetch();
   await handleUpdate(textUpdate('อยากทำระบบจองคิว ราคาเท่าไหร่'), env(b.bucket), first.fetcher);
-  assert.deepEqual(first.calls.map((c) => c.body.chat_id), [OWNER, CUSTOMER]);
-  assert.match(String(first.calls[0].body.text), /อยากทำระบบจองคิว/);
-  assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
+  assert.deepEqual(first.calls.map((c) => c.body.chat_id), [OWNER, OWNER, CUSTOMER]);
+  assert.deepEqual(first.calls[1], { method: 'copyMessage', body: { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 7 } });
+  assert.equal(b.store.get(relayKey(OWNER, 100)), String(CUSTOMER));
   const second = fakeFetch();
   await handleUpdate(textUpdate('ขอบคุณครับ'), env(b.bucket), second.fetcher);
-  assert.deepEqual(second.calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.deepEqual(second.calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
 });
 
 test('quote button: quote reply, quiet window, owner notified; later text only reaches the owner', async () => {
@@ -112,12 +112,12 @@ test('quote button: quote reply, quiet window, owner notified; later text only r
   assert.ok(b.store.has(`control/telegram/quoting/${CUSTOMER}`));
   const later = fakeFetch();
   await handleUpdate(textUpdate('ร้านขายเสื้อ อยากให้ลูกค้าสั่งผ่านแชต'), env(b.bucket), later.fetcher);
-  assert.deepEqual(later.calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.deepEqual(later.calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
 });
 
 test('owner reply to a relayed message reaches the customer; a stray owner message gets help text', async () => {
   const b = memBucket();
-  b.store.set(relayKey(555), String(CUSTOMER));
+  b.store.set(relayKey(OWNER, 555), String(CUSTOMER));
   const { fetcher, calls } = fakeFetch();
   await handleUpdate(textUpdate('ได้ครับ เดี๋ยวส่งใบเสนอราคาให้', Number(OWNER), { reply_to_message: { message_id: 555 } }), env(b.bucket), fetcher);
   assert.deepEqual(calls.map((c) => c.body.chat_id), [CUSTOMER, Number(OWNER)]);
@@ -133,21 +133,30 @@ test('quiet window: a typed price word goes to the owner, not the catalog; /pric
   const b = memBucket([`control/telegram/quoting/${CUSTOMER}`]);
   const typed = fakeFetch();
   await handleUpdate(textUpdate('ราคา'), env(b.bucket), typed.fetcher);
-  assert.deepEqual(typed.calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.deepEqual(typed.calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
   const cmd = fakeFetch();
   await handleUpdate(textUpdate('/prices'), env(b.bucket), cmd.fetcher);
   assert.match(String(cmd.calls[0].body.text), /แพ็กเกจและราคา/);
 });
 
-test('a long customer message reaches the owner in parts under the Telegram limit, each reply-able', async () => {
+test('a customer message is copied whole to the owner (links kept) under a header; both are reply-able', async () => {
   const b = memBucket();
   const { fetcher, calls } = fakeFetch();
-  await handleUpdate(textUpdate('ก'.repeat(8000)), env(b.bucket), fetcher);
+  await handleUpdate(textUpdate('ก'.repeat(4000)), env(b.bucket), fetcher);
   const toOwner = calls.filter((c) => c.body.chat_id === OWNER);
-  assert.equal(toOwner.length, 3);
-  for (const c of toOwner) assert.ok([...String(c.body.text)].length <= 4096);
-  assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
-  assert.equal(b.store.get(relayKey(102)), String(CUSTOMER));
+  assert.deepEqual(toOwner.map((c) => c.method), ['sendMessage', 'copyMessage']);
+  assert.ok([...String(toOwner[0].body.text)].length < 200, 'header only, the message itself is copied');
+  assert.equal(b.store.get(relayKey(OWNER, 100)), String(CUSTOMER));
+  assert.equal(b.store.get(relayKey(OWNER, 101)), String(CUSTOMER));
+});
+
+test('the quote button (no original message) reaches the owner as text, split under the limit', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch({ ...doc, build_offers: [{ ...doc.build_offers[0], thaiName: 'ก'.repeat(70) }] });
+  await handleUpdate({ update_id: 99100, callback_query: { id: 'cb9', from: { id: CUSTOMER }, data: 'quote:line-chatbot-sme-v1', message: { chat: { id: CUSTOMER, type: 'private' } } } }, env(b.bucket), fetcher);
+  const toOwner = calls.filter((c) => c.body.chat_id === OWNER);
+  assert.equal(toOwner.length, 1);
+  assert.ok([...String(toOwner[0].body.text)].length <= 4096);
 });
 
 test('owner unreachable → the customer is told to email instead of getting the ack', async () => {
@@ -159,8 +168,8 @@ test('owner unreachable → the customer is told to email instead of getting the
     return body.chat_id === OWNER ? Response.json({ ok: false, description: 'Forbidden: bot was blocked' }, { status: 403 }) : Response.json({ ok: true, result: { message_id: 1 } });
   }) as typeof fetch;
   await handleUpdate(textUpdate('สนใจทำเว็บ'), env(b.bucket), fetcher);
-  assert.equal(calls.length, 2);
-  assert.match(String(calls[1].body.text), /bookchaowalit\.work@gmail\.com/);
+  assert.equal(calls.length, 3);
+  assert.match(String(calls.at(-1)!.body.text), /bookchaowalit\.work@gmail\.com/);
   assert.ok(!b.store.has(`control/telegram/acked/${CUSTOMER}`));
 });
 
@@ -279,7 +288,7 @@ test('a typed quote request inside the quiet window only reaches the owner', asy
   const b = memBucket([`control/telegram/quoting/${CUSTOMER}`]);
   const { fetcher, calls } = fakeFetch();
   await handleUpdate(textUpdate('ขอใบเสนอราคาเดิมอีกครั้งครับ'), env(b.bucket), fetcher);
-  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
 });
 
 test('a photo without caption is copied to the owner and is reply-able', async () => {
@@ -289,7 +298,7 @@ test('a photo without caption is copied to the owner and is reply-able', async (
   await handleUpdate(u, env(b.bucket), fetcher);
   const copy = calls.find((c) => c.method === 'copyMessage');
   assert.deepEqual(copy?.body, { chat_id: OWNER, from_chat_id: CUSTOMER, message_id: 55 });
-  assert.equal(b.store.get(relayKey(100)), String(CUSTOMER));
+  assert.equal(b.store.get(relayKey(OWNER, 100)), String(CUSTOMER));
 });
 
 test('a customer edit reaches the owner marked as edited; no reply to the customer', async () => {
@@ -297,6 +306,7 @@ test('a customer edit reaches the owner marked as edited; no reply to the custom
   const { fetcher, calls } = fakeFetch();
   const u: TgUpdate = { update_id: 99002, edited_message: { message_id: 8, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER }, text: 'งบ 40,000 ครับ' } };
   await handleUpdate(u, env(b.bucket), fetcher);
-  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
   assert.match(String(calls[0].body.text), /✏️ แก้ไขข้อความ/);
+  assert.equal(calls[1].method, 'copyMessage');
 });
