@@ -19,6 +19,7 @@ import {
   certCacheSize,
   clearCertCache,
   CERT_CACHE_MAX,
+  OFFERS_BUDGET_MS,
 } from '../src/alexa.js';
 import type { OffersDoc } from '../src/line.js';
 import { handleRequest, type Env } from '../src/worker.js';
@@ -116,6 +117,29 @@ test('certificate cache: only verified chains, bounded; a rejected chain is neve
   const bigFetcher = (async () => new Response(new ReadableStream({ start(c) { for (let i = 0; i < 70; i++) c.enqueue(new Uint8Array(1024)); c.close(); } }))) as unknown as typeof fetch;
   assert.deepEqual(await (await handleAlexaBody(huge.headers, huge.body, { ALEXA_SKILL_ID: SKILL }, bigFetcher, now, trusted)).json(), { error: 'cert_fetch' });
   clearCertCache();
+});
+
+test('an issuer that is not a CA cannot vouch for the leaf', () => {
+  // A second "leaf" (no CA:TRUE) signs a fake echo-api certificate: rejected even though the root is trusted.
+  ssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'notca.key', '-out', 'notca.csr', '-subj', '/CN=Not A CA');
+  writeFileSync(join(dir, 'notca.ext'), 'basicConstraints=critical,CA:FALSE\n');
+  ssl('x509', '-req', '-in', 'notca.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial', '-out', 'notca.crt', '-days', '3650', '-extfile', 'notca.ext');
+  ssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'fake.key', '-out', 'fake.csr', '-subj', '/CN=echo-api.amazon.com');
+  ssl('x509', '-req', '-in', 'fake.csr', '-CA', 'notca.crt', '-CAkey', 'notca.key', '-CAcreateserial', '-out', 'fake.crt', '-days', '3650', '-extfile', 'san.ext');
+  const chain = splitPem(['fake.crt', 'notca.crt', 'ca.crt'].map((f) => readFileSync(join(dir, f), 'utf8')).join(''));
+  assert.equal(checkChain(chain, Date.now() + 1_000, trusted), 'certificate_chain');
+});
+
+test('a slow price list does not hold the answer past the budget', async () => {
+  const ok = signed(envelope({ type: 'LaunchRequest' }));
+  const slowFetcher = (async (input: RequestInfo | URL) => {
+    if (String(input) === CERT_URL) return new Response(chainPem);
+    return new Promise<Response>(() => {}); // offers.json never answers
+  }) as typeof fetch;
+  const started = Date.now();
+  const res = await handleAlexaBody(ok.headers, ok.body, { ALEXA_SKILL_ID: SKILL }, slowFetcher, now, trusted);
+  assert.ok(Date.now() - started < OFFERS_BUDGET_MS + 1_500);
+  assert.match((await res.json()).response.outputSpeech.text, /not available right now/);
 });
 
 test('an expired intermediate fails the chain even when the leaf is in date', () => {

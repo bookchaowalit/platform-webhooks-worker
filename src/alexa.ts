@@ -67,7 +67,8 @@ export function checkChain(certs: X509Certificate[], nowMs: number, trusted: Rea
     if (nowMs < Date.parse(certs[i].validFrom) || nowMs > Date.parse(certs[i].validTo)) return 'certificate_expired';
     if (trusted.has(spkiHash(certs[i]))) return null; // reached a trusted root key
     const issuer = certs[i + 1];
-    if (!issuer || !certs[i].checkIssued(issuer) || !certs[i].verify(issuer.publicKey)) return 'certificate_chain';
+    // An issuer must be a CA (basicConstraints CA:TRUE); a leaf-type certificate cannot vouch for another.
+    if (!issuer || !issuer.ca || !certs[i].checkIssued(issuer) || !certs[i].verify(issuer.publicKey)) return 'certificate_chain';
   }
   return 'certificate_untrusted';
 }
@@ -84,6 +85,9 @@ export function verifyBodySignature(leaf: X509Certificate, signatureB64: string 
 // Only chains that passed checkChain are cached, at most CERT_CACHE_MAX of them (oldest evicted), so
 // unverified requests can never grow it; Amazon uses one or two chain URLs at a time.
 export const CERT_CACHE_MAX = 4;
+// Alexa waits about 8 s for an answer: at most 3 s for the chain and 3 s for the price list leaves headroom.
+export const CERT_FETCH_MS = 3_000;
+export const OFFERS_BUDGET_MS = 3_000;
 const CERT_CACHE_MS = 60 * 60 * 1000;
 const CERT_MAX_BYTES = 64 * 1024;
 const certCache = new Map<string, { certs: X509Certificate[]; at: number }>();
@@ -91,7 +95,7 @@ export const clearCertCache = () => certCache.clear();
 export const certCacheSize = () => certCache.size;
 
 async function fetchCerts(url: string, fetcher: typeof fetch): Promise<X509Certificate[] | null> {
-  const res = await fetcher(url, { signal: AbortSignal.timeout(5_000) });
+  const res = await fetcher(url, { signal: AbortSignal.timeout(CERT_FETCH_MS) });
   if (!res.ok) return null;
   if (Number(res.headers.get('content-length') ?? '0') > CERT_MAX_BYTES) return null;
   // Count bytes while reading and stop at the cap: Content-Length may be missing or wrong.
@@ -309,6 +313,9 @@ export async function handleAlexaBody(
   const t = envelope.request?.type;
   const intent = envelope.request?.intent?.name;
   const needsCatalog = t !== 'SessionEndedRequest' && intent !== 'AMAZON.StopIntent' && intent !== 'AMAZON.CancelIntent';
-  const reply = alexaReply(envelope, needsCatalog ? await loadOffers(env, fetcher) : null);
+  const offers = needsCatalog
+    ? await Promise.race([loadOffers(env, fetcher), new Promise<null>((resolve) => setTimeout(() => resolve(null), OFFERS_BUDGET_MS))])
+    : null;
+  const reply = alexaReply(envelope, offers);
   return reply ? json(reply) : json({ version: '1.0', response: {} });
 }
