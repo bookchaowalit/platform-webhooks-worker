@@ -135,7 +135,7 @@ test('a genuine signed request gets an answer; tampering, wrong skill, stale tim
   const ok = signed(envelope({ type: 'LaunchRequest' }));
   const res = await handleAlexaBody(ok.headers, ok.body, { ALEXA_SKILL_ID: SKILL }, certFetcher(), now, trusted);
   assert.equal(res.status, 200);
-  assert.match((await res.json()).response.outputSpeech.text, /Welcome to Solo Empire/);
+  assert.match((await res.json()).response.outputSpeech.text, /Welcome to Kinetik/);
 
   const tampered = signed(envelope({ type: 'LaunchRequest' }));
   const changed = new TextEncoder().encode(new TextDecoder().decode(tampered.body).replace('LaunchRequest', 'IntentRequest'));

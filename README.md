@@ -217,7 +217,7 @@ After a verified deploy, update the `hooks.bookchaowalit.com` entry status in
 
 ## Alexa skill (`POST /alexa`, smart speaker sales channel)
 
-`src/alexa.ts` is the endpoint of a custom Alexa skill, "Solo Empire Agency". It is English-only, because Alexa
+`src/alexa.ts` is the endpoint of a custom Alexa skill, "Kinetik" (the agency brand; the site no longer uses the Solo Empire name). It is English-only, because Alexa
 has no Thai voice. It reads the same offers as `/pricing` and the LINE / Telegram bots (`loadOffers`).
 - "list offers" speaks every package with its starting price.
 - "how much is the <offer>" speaks the price and puts the links in a card in the Alexa phone app. Build offers
@@ -238,12 +238,12 @@ Any failure answers 400; a worker without `ALEXA_SKILL_ID` answers 503. This nee
 for `node:crypto` `X509Certificate`. It was checked in workerd against Amazon's real chain.
 
 Skill files: `alexa/skill.json` (manifest, endpoint `https://hooks.bookchaowalit.com/alexa`, certificate type
-"Trusted") and `alexa/interaction-model.en-US.json` (invocation "solo empire agency", the slot values are the
+"Trusted") and `alexa/interaction-model.en-US.json` (invocation "kinetic studio", spelled as Alexa hears the brand, the slot values are the
 offer ids). `tests/alexa.test.ts` keeps the slot values in step with the offers.
 
 Owner setup (once):
 1. Sign in at https://developer.amazon.com/alexa/console/ask with an Amazon account (creating the developer
-   account is free). Create a skill: "Solo Empire Agency", Custom model, English (US), "Provision your own"
+   account is free). Create a skill: "Kinetik", Custom model, English (US), "Provision your own"
    backend.
 2. In the JSON Editor, paste `alexa/interaction-model.en-US.json`. Save, then Build.
 3. Under Endpoint, choose HTTPS and enter `https://hooks.bookchaowalit.com/alexa`. For the certificate, pick

@@ -267,7 +267,7 @@ export function alexaReply(envelope: AlexaRequestEnvelope, doc: OffersDoc | null
   if (name === 'AMAZON.StopIntent' || name === 'AMAZON.CancelIntent') return say('Goodbye.', true); // no catalog needed
   if (!doc) return say('Sorry, the price list is not available right now. Please try again in a minute.', true);
   if (request.type === 'LaunchRequest') {
-    return say('Welcome to Solo Empire. We build LINE chatbots, booking systems, websites, sales dashboards and automation, and we write SEO reports. Say: list offers, or ask the price of one.', false);
+    return say('Welcome to Kinetik. We build LINE chatbots, booking systems, websites, sales dashboards and automation, and we write SEO reports. Say: list offers, or ask the price of one.', false);
   }
   if (request.type !== 'IntentRequest' || !request.intent) return say('Sorry, I can only talk about our offers.', true);
   switch (request.intent.name) {

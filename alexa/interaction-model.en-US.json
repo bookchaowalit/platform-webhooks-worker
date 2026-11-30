@@ -1,7 +1,7 @@
 {
   "interactionModel": {
     "languageModel": {
-      "invocationName": "solo empire agency",
+      "invocationName": "kinetic studio",
       "intents": [
         {
           "name": "AMAZON.CancelIntent",

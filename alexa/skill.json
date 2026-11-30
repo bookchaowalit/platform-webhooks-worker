@@ -4,13 +4,13 @@
     "publishingInformation": {
       "locales": {
         "en-US": {
-          "name": "Solo Empire Agency",
-          "summary": "Hear Solo Empire Group's packages and prices, and get the quote or payment link in your Alexa app.",
-          "description": "Solo Empire Group builds LINE chatbots, booking systems, business websites, sales dashboards and business automation, and writes SEO reports from Search Console data. Ask for the list of offers or the price of one; the skill reads the starting price and puts the LINE quote link or the secure Stripe payment link in your Alexa app. Nothing is charged by voice.",
+          "name": "Kinetik",
+          "summary": "Hear Kinetik's packages and prices, and get the quote or payment link in your Alexa app.",
+          "description": "Kinetik builds LINE chatbots, booking systems, business websites, sales dashboards and business automation, and writes SEO reports from Search Console data. Ask for the list of offers or the price of one; the skill reads the starting price and puts the LINE quote link or the secure Stripe payment link in your Alexa app. Nothing is charged by voice.",
           "examplePhrases": [
-            "Alexa, open solo empire agency",
-            "Alexa, ask solo empire agency what do you offer",
-            "Alexa, ask solo empire agency how much is the business website"
+            "Alexa, open kinetic studio",
+            "Alexa, ask kinetic studio what do you offer",
+            "Alexa, ask kinetic studio how much is the business website"
           ],
           "keywords": [
             "agency",
