@@ -311,9 +311,23 @@ test('a customer edit reaches the owner marked as edited; no reply to the custom
   const { fetcher, calls } = fakeFetch();
   const u: TgUpdate = { update_id: 99002, edited_message: { message_id: 8, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER }, text: 'งบ 40,000 ครับ' } };
   await handleUpdate(u, env(b.bucket), fetcher);
-  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER, OWNER]);
+  // The edited text itself is sent (from this event), not a copy of whatever the message says by now.
+  assert.deepEqual(calls.map((c) => c.body.chat_id), [OWNER]);
+  assert.equal(calls[0].method, 'sendMessage');
   assert.match(String(calls[0].body.text), /✏️ แก้ไขข้อความ/);
-  assert.equal(calls[1].method, 'copyMessage');
+  assert.match(String(calls[0].body.text), /งบ 40,000 ครับ/);
+  assert.ok(!calls.some((c) => c.method === 'copyMessage'));
+});
+
+test('two quick text edits reach the owner as two different versions', async () => {
+  const b = memBucket();
+  const { fetcher, calls } = fakeFetch();
+  const edit = (id: number, text: string): TgUpdate => ({ update_id: id, edited_message: { message_id: 8, chat: { id: CUSTOMER, type: 'private' }, from: { id: CUSTOMER }, text } });
+  await handleUpdate(edit(99010, 'โทร 081-111-1111'), env(b.bucket), fetcher);
+  await handleUpdate(edit(99011, 'โทร 081-222-2222'), env(b.bucket), fetcher);
+  const texts = calls.map((c) => String(c.body.text));
+  assert.ok(texts.some((t) => t.includes('081-111-1111')));
+  assert.ok(texts.some((t) => t.includes('081-222-2222')));
 });
 
 test('a re-send across any day/week boundary is skipped; a recycled update_id days later is handled', async () => {

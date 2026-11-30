@@ -327,7 +327,10 @@ async function handleOnce(update: TgUpdate, env: TelegramEnv, fetcher: typeof fe
   if (edited) {
     if (edited.chat.type !== 'private' || String(edited.chat.id) === env.TELEGRAM_OWNER_CHAT_ID) return;
     // No ack on success (the customer already had one); if the owner cannot get the new version, say so.
-    if (!(await relayToOwner(env, edited, '✏️ แก้ไขข้อความ · ', fetcher))) await tgCall(env, 'sendMessage', unreachableMessage(edited.chat.id), fetcher);
+    // A text edit is sent as the text that came with this event (copyMessage would fetch whatever the message
+    // says now, so two quick edits could both show the last one); media edits are still copied.
+    const version = edited.text ? { ...edited, message_id: 0 } : edited;
+    if (!(await relayToOwner(env, version, '✏️ แก้ไขข้อความ · ', fetcher))) await tgCall(env, 'sendMessage', unreachableMessage(edited.chat.id), fetcher);
     return;
   }
 

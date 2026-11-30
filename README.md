@@ -256,6 +256,9 @@ Owner setup (once):
 Words that fit more than one package (for example "automation") get "Did you mean ...?" instead of a guess, even when Alexa resolved a synonym.
 
 Known gaps:
+- The chain check pins the root keys and requires every issuer to be a CA, but does not enforce
+  `pathLenConstraint` (Node's `X509Certificate` does not expose it). A misissued sub-CA under Amazon's own
+  roots would be needed to exploit it.
 - English only.
 - Card links are plain text, so the customer copies or taps them in the Alexa app.
 - No account linking, so the bot cannot match a speaker user to a LINE chat.
