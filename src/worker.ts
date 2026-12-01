@@ -342,15 +342,16 @@ async function handleTelegram(request: Request, env: Env, ctx: ExecutionContextL
 
 // A parked event means a failed forward: answer 503 so the uptime Worker alerts on Telegram.
 async function handleHealth(env: Env): Promise<Response> {
-  if (!env.HOOKS_DLQ?.metrics) return json({ ok: true });
-  let backlog: number | null = null;
   try {
-    backlog = (await env.HOOKS_DLQ.metrics()).backlogCount;
+    const backlog = (await env.HOOKS_DLQ?.metrics?.())?.backlogCount;
+    if (typeof backlog === 'number' && Number.isSafeInteger(backlog) && backlog >= 0) {
+      const ok = backlog === 0;
+      return json({ ok, dlq_backlog: backlog }, ok ? 200 : 503);
+    }
   } catch {
-    backlog = null;
+    // Report the read failure without exposing details from the binding.
   }
-  if (backlog !== null && backlog > 0) return json({ ok: false, dlq_backlog: backlog }, 503);
-  return json({ ok: true, dlq_backlog: backlog });
+  return json({ ok: false, dlq_backlog: null }, 503);
 }
 
 export async function handleRequest(request: Request, env: Env, ctx: ExecutionContextLike, nowSeconds?: number): Promise<Response> {

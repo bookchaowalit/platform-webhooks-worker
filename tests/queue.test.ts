@@ -113,3 +113,26 @@ test('/healthz answers 503 while hooks-inbound-dlq holds parked events', async (
   const bad = await handleRequest(new Request('https://hooks.example.com/healthz'), makeEnv({ HOOKS_DLQ: dlq(1) }).env, { waitUntil() {} });
   assert.equal(bad.status, 503);
 });
+
+test('/healthz rejects unreadable or invalid DLQ counts', async (t) => {
+  const send = async () => null;
+  const count = (backlogCount: unknown) => ({ send, async metrics() { return { backlogCount: backlogCount as number }; } });
+  const cases = {
+    missing: { send },
+    rejected: { send, async metrics() { throw new Error('upstream details'); } },
+    null: count(null),
+    string: count('0'),
+    negative: count(-1),
+    fractional: count(0.5),
+    infinite: count(Infinity),
+    unsafe: count(Number.MAX_SAFE_INTEGER + 1),
+  };
+  for (const [name, binding] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const { env } = makeEnv({ HOOKS_DLQ: binding });
+      const result = await handleRequest(new Request('https://hooks.example.com/healthz'), env, { waitUntil() {} });
+      assert.equal(result.status, 503);
+      assert.deepEqual(await result.json(), { ok: false, dlq_backlog: null });
+    });
+  }
+});
