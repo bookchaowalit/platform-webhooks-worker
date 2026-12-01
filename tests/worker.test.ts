@@ -148,11 +148,11 @@ test('forward failure does not affect the 200 response', async () => {
   assert.equal(puts.length, 1);
 });
 
-test('GET /healthz returns ok', async () => {
+test('GET /healthz requires the DLQ binding', async () => {
   const { env } = makeEnv();
   const res = await handleRequest(new Request('https://hooks.example.com/healthz'), env, makeCtx().ctx);
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true });
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { ok: false, dlq_backlog: null });
 });
 
 test('unknown path returns 404 and GET /stripe returns 405', async () => {
