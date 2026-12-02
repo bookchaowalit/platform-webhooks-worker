@@ -36,11 +36,13 @@ Current slice: **Stripe only**. LINE, GitHub, and iPaaS sources are future slice
 ## Local checks
 
 ```bash
-cd infra/hooks-worker
-npm install
+npm ci
 npm test
 npm run typecheck
 ```
+
+`npm test` starts the configured Worker entrypoint at its compatibility date in
+Miniflare and checks signed redeliveries against a local R2 binding.
 
 ## State (2026-10-24)
 
