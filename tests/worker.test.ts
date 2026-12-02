@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
 import { computeSignature, handleRequest, MAX_BODY_BYTES, stripeObjectKey, type Env } from '../src/worker.js';
 
@@ -8,9 +9,12 @@ const forwardCredential = ['fixture', 'forward', 'value'].join('-');
 const now = 1_790_000_000; // 2026-09-21T13:33:20Z
 
 function makeEnv(extra: Partial<Env> = {}) {
-  const puts: { key: string; value: string }[] = [];
+  const puts: { key: string; value: Uint8Array }[] = [];
   const env: Env = {
-    HOOKS_BUCKET: { async put(key, value) { puts.push({ key, value }); return null; } },
+    HOOKS_BUCKET: {
+      async put(key, value) { puts.push({ key, value }); return {}; },
+      async get() { return null; },
+    },
     STRIPE_WEBHOOK_SECRET: signingKey,
     ...extra,
   };
@@ -49,8 +53,20 @@ test('valid signature stores raw event in R2 and returns 200', async () => {
   assert.deepEqual(await res.json(), { received: true });
   assert.equal(puts.length, 1);
   assert.equal(puts[0].key, 'bronze/stripe/2026/09/21/evt_1TestABC.json');
-  assert.equal(puts[0].value, body);
+  assert.deepEqual(puts[0].value, new TextEncoder().encode(body));
   assert.equal(pending.length, 0, 'no forward without FORWARD_URL/FORWARD_TOKEN');
+});
+
+test('Stripe validates and archives the exact signed UTF-8 bytes', async () => {
+  const body = new TextEncoder().encode('\uFEFF' + JSON.stringify({ ...event, example: 'ทดสอบ' }));
+  const signature = createHmac('sha256', signingKey).update(`${now}.`).update(body).digest('hex');
+  const request = new Request('https://hooks.example.com/stripe', {
+    method: 'POST', headers: { 'stripe-signature': `t=${now},v1=${signature}` }, body,
+  });
+  const { env, puts } = makeEnv();
+  const result = await handleRequest(request, env, makeCtx().ctx, now);
+  assert.equal(result.status, 200);
+  assert.deepEqual(puts[0].value, body);
 });
 
 test('bad signature returns 400 without echoing body or writing R2', async () => {
@@ -106,6 +122,17 @@ test('missing signing secret returns 503', async () => {
   assert.equal(res.status, 503);
 });
 
+test('the legacy path still archives an event when forwarding is only partially configured', async () => {
+  const body = JSON.stringify(event);
+  const { env, puts } = makeEnv({ FORWARD_URL: 'https://forward.example.com/in' });
+  const { ctx, pending } = makeCtx();
+  const response = await handleRequest(post(body, await signed(body)), env, ctx, now);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'forward_not_configured' });
+  assert.equal(puts.length, 1);
+  assert.equal(pending.length, 0);
+});
+
 test('forward posts minimal summary via waitUntil when configured', async () => {
   const body = JSON.stringify(event);
   const { env } = makeEnv({ FORWARD_URL: 'https://forward.example.com/in', FORWARD_TOKEN: forwardCredential });
@@ -123,6 +150,7 @@ test('forward posts minimal summary via waitUntil when configured', async () => 
   }
   assert.equal(calls.length, 1);
   assert.equal(calls[0].headers.get('authorization'), `Bearer ${forwardCredential}`);
+  assert.equal(calls[0].headers.get('idempotency-key'), event.id);
   assert.deepEqual(await calls[0].json(), {
     id: 'evt_1TestABC', type: 'checkout.session.completed', amount: 49000, currency: 'thb',
     created: now, livemode: false, payment_link: 'plink_123',

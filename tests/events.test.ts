@@ -8,7 +8,10 @@ const now = 1_790_000_000;
 
 function setup() {
   const puts: string[] = [];
-  const env: Env = { HOOKS_BUCKET: { async put(key) { puts.push(key); return null; } }, STRIPE_WEBHOOK_SECRET: signingKey };
+  const env: Env = {
+    HOOKS_BUCKET: { async put(key) { puts.push(key); return {}; }, async get() { return null; } },
+    STRIPE_WEBHOOK_SECRET: signingKey,
+  };
   const ctx = { waitUntil() {} };
   return { env, ctx, puts };
 }
@@ -35,10 +38,15 @@ test('event ids that could escape the R2 prefix or are not Stripe ids are reject
   }
 });
 
-test('events without a string type or a numeric created time are rejected', async () => {
-  for (const event of [{ id: 'evt_1', created: now }, { id: 'evt_1', type: 'x', created: '1790000000' }]) {
-    const { response } = await send(JSON.stringify(event));
+test('events without a string type or a valid created time are rejected', async () => {
+  for (const event of [
+    { id: 'evt_1', created: now }, { id: 'evt_1', type: 'x', created: '1790000000' },
+    { id: 'evt_1', type: 'x', created: -1 }, { id: 'evt_1', type: 'x', created: now + 0.5 },
+    { id: 'evt_1', type: 'x', created: Number.MAX_SAFE_INTEGER },
+  ]) {
+    const { response, puts } = await send(JSON.stringify(event));
     assert.equal(response.status, 400);
+    assert.equal(puts.length, 0);
   }
 });
 

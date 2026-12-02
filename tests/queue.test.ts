@@ -21,7 +21,7 @@ function makeEnv(extra: Partial<Env> = {}) {
   const puts: string[] = [];
   const sent: unknown[] = [];
   const env: Env = {
-    HOOKS_BUCKET: { async put(key) { puts.push(key); return null; } },
+    HOOKS_BUCKET: { async put(key) { puts.push(key); return {}; }, async get() { return null; } },
     HOOKS_QUEUE: { async send(body) { sent.push(body); return null; } },
     STRIPE_WEBHOOK_SECRET: signingKey,
     ...extra,
@@ -29,8 +29,8 @@ function makeEnv(extra: Partial<Env> = {}) {
   return { env, puts, sent };
 }
 
-async function post(env: Env) {
-  const body = JSON.stringify(event);
+async function post(env: Env, receivedEvent = event) {
+  const body = JSON.stringify(receivedEvent);
   const signature = `t=${now},v1=${await computeSignature(signingKey, now, body)}`;
   const request = new Request('https://hooks.example.com/stripe', { method: 'POST', headers: { 'stripe-signature': signature }, body });
   return handleRequest(request, env, { waitUntil() { throw new Error('no best-effort forward when queued'); } }, now);
@@ -69,6 +69,49 @@ test('a queue failure answers 503 so Stripe retries', async () => {
   assert.deepEqual(await res.json(), { error: 'queue_unavailable' });
 });
 
+test('redelivery after a queue failure republishes the original archived event', async () => {
+  let original: Uint8Array<ArrayBuffer> | undefined;
+  const sent: Envelope[] = [];
+  let attempts = 0;
+  const { env } = makeEnv({
+    HOOKS_BUCKET: {
+      async put(_key, value, options) {
+        assert.equal(options?.onlyIf?.get('if-none-match'), '*');
+        if (original) return null;
+        original = value;
+        return {};
+      },
+      async get() {
+        const archived = original;
+        return archived ? { size: archived.byteLength, arrayBuffer: async () => archived.buffer } : null;
+      },
+    },
+    HOOKS_QUEUE: {
+      async send(body) {
+        if (++attempts === 1) throw new Error('synthetic outage');
+        sent.push(body as Envelope);
+      },
+    },
+  });
+  assert.equal((await post(env)).status, 503);
+  const redelivery = { ...event, data: { object: { ...event.data.object, amount_received: 1 } } };
+  assert.equal((await post(env, redelivery)).status, 200);
+  assert.equal(new TextDecoder().decode(original), JSON.stringify(event));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, event.id);
+  assert.equal(sent[0].data.amount, event.data.object.amount_received);
+});
+
+test('a conditional write without a readable archive does not publish another envelope', async () => {
+  const { env, sent } = makeEnv({
+    HOOKS_BUCKET: { async put() { return null; }, async get() { return null; } },
+  });
+  const response = await post(env);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'archive_unavailable' });
+  assert.deepEqual(sent, []);
+});
+
 test('consumer forwards the envelope with an idempotency key and acks on 2xx', async () => {
   const calls: { url: string; init: RequestInit }[] = [];
   globalThis.fetch = (async (url: string, init: RequestInit) => { calls.push({ url, init }); return new Response('{}', { status: 202 }); }) as typeof fetch;
@@ -103,6 +146,22 @@ test('consumer acks without a call when no forward target is configured', async 
   const { m, state } = message(envelope(event));
   await handleQueue({ queue: 'hooks-inbound', messages: [m] }, env);
   assert.equal(state.acked, true);
+});
+
+test('a partially configured forwarder retries instead of acknowledging and is unhealthy', async () => {
+  for (const config of [{ FORWARD_URL: 'https://target.example.com/in' }, { FORWARD_TOKEN: forwardCredential }]) {
+    let calls = 0;
+    globalThis.fetch = (async () => { calls += 1; throw new Error('must not be called'); }) as typeof fetch;
+    const { env } = makeEnv({
+      ...config, HOOKS_DLQ: { async send() {}, async metrics() { return { backlogCount: 0 }; } },
+    });
+    const { m, state } = message(envelope(event), 2);
+    await handleQueue({ queue: 'hooks-inbound', messages: [m] }, env);
+    assert.equal(calls, 0);
+    assert.deepEqual(state, { acked: false, retryDelay: 60 });
+    const health = await handleRequest(new Request('https://hooks.example.com/healthz'), env, { waitUntil() {} });
+    assert.equal(health.status, 503);
+  }
 });
 
 test('/healthz answers 503 while hooks-inbound-dlq holds parked events', async () => {

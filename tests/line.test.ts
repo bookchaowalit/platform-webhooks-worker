@@ -232,7 +232,7 @@ function lineEnv(extra: Partial<Env> = {}) {
   const puts: { key: string; value: string }[] = [];
   const hookPuts: string[] = [];
   const env: Env = {
-    HOOKS_BUCKET: { async put(key) { hookPuts.push(key); return null; } },
+    HOOKS_BUCKET: { async put(key) { hookPuts.push(key); return {}; }, async get() { return null; } },
     LINE_BUCKET: { async put(key: string, value: string) { puts.push({ key, value }); return null; }, async head() { return null; } },
     LINE_CHANNEL_SECRET: channelKey,
     LINE_CHANNEL_ACCESS_TOKEN: accessValue,

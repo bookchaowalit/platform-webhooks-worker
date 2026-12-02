@@ -10,8 +10,8 @@ Current slice: **Stripe only**. LINE, GitHub, and iPaaS sources are future slice
 
 | Route | Behavior |
 |---|---|
-| `POST /stripe` | Verifies `Stripe-Signature` (`t=...,v1=...`, HMAC-SHA256 over `${t}.${rawBody}`, constant-time compare, 300 s tolerance). Invalid → `400`, without echoing the body. Valid → raw JSON written to `HOOKS_BUCKET` at `bronze/stripe/YYYY/MM/DD/<event.id>.json` (UTC date of `event.created`; the same id overwrites, so Stripe retries are idempotent), then `200 {"received":true}`. |
-| `GET /healthz` | `200 {"ok":true,"dlq_backlog":0}` when `hooks-inbound-dlq` reports zero messages. A positive backlog or an unavailable count returns `503` so the uptime Worker can alert. |
+| `POST /stripe` | Verifies `Stripe-Signature` against the original request bytes using HMAC-SHA256 and a 300 s tolerance. Conditionally creates `bronze/stripe/YYYY/MM/DD/<event.id>.json` in `HOOKS_BUCKET` with the first verified payload. Redelivery reads the archived payload before retrying the enqueue. Successful acceptance returns `200 {"received":true}`. |
+| `GET /healthz` | `200 {"ok":true,"dlq_backlog":0}` when the DLQ reports zero messages and the forwarding configuration is consistent. A positive backlog, unavailable count, or partially configured forwarder returns `503`. |
 | anything else | `404` (`405` for non-POST `/stripe`) |
 
 - Body limit: 256 KB (`413` above it).
@@ -23,14 +23,15 @@ Current slice: **Stripe only**. LINE, GitHub, and iPaaS sources are future slice
   `{id,type:"stripe.<type>",version,occurred_at,producer,correlation_id,causation_id,data}`
   to the Cloudflare Queue `hooks-inbound`; `data` is the minimal summary
   `{id,type,amount,currency,created,livemode,payment_link}` (no emails or names). If the
-  queue send fails the answer is `503`, so Stripe retries (the R2 write is idempotent).
+  archive is unavailable or the queue send fails, the answer is `503` so Stripe retries.
 - Consumer: the same Worker consumes `hooks-inbound`. With `FORWARD_URL` and
   `FORWARD_TOKEN` set it POSTs the envelope with a bearer credential and an
   `idempotency-key` header (= event id); a non-2xx or network error is retried after
-  30 s × attempt, and after 5 retries the message moves to `hooks-inbound-dlq`. Without a
-  target it acks (the raw event in R2 is the source of truth).
-- Without the `HOOKS_QUEUE` binding (local tests) the old best-effort `ctx.waitUntil`
-  forward of the summary is used.
+  30 s × attempt, and after 5 retries the message moves to `hooks-inbound-dlq`. With
+  both settings absent, the consumer acknowledges in archive-only mode. If just one
+  setting is present, the consumer retries and readiness returns `503`.
+- Without the `HOOKS_QUEUE` binding the optional best-effort `ctx.waitUntil` forward
+  sends the summary with the same idempotency key.
 
 ## Local checks
 
