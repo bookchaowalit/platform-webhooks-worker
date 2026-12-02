@@ -7,7 +7,7 @@
 ก่อนหน้านี้ forward เป็น best effort ผ่าน `ctx.waitUntil`; forward ที่ fail หายไป (ADR-0008 "Current state")
 
 ## Decision
-- หลัง R2 write ส่ง envelope `{id,type:"stripe.<type>",version:1,occurred_at,producer:"hooks-worker",correlation_id,causation_id:null,data}` เข้า `hooks-inbound` (binding `HOOKS_QUEUE`); send fail → `503` ให้ Stripe retry
+- หลัง conditional create ใน R2 ส่ง envelope `{id,type:"stripe.<type>",version:1,occurred_at,producer:"hooks-worker",correlation_id,causation_id:null,data}` เข้า `hooks-inbound` หาก Stripe ส่งซ้ำ ให้อ่าน bytes ที่เก็บไว้ครั้งแรกเพื่อนำมาสร้าง envelope เดิม ถ้าอ่านไม่ได้หรือส่งเข้าคิวล้มเหลว ตอบ `503` ให้ Stripe retry
 - Consumer ใน Worker เดียวกัน: `max_batch_size = 10`, `max_batch_timeout = 5`, `max_retries = 5`, `dead_letter_queue = "hooks-inbound-dlq"`; retry delay `30 s × attempts`; timeout ต่อ forward 10 s
 - `/healthz` อ่าน `HOOKS_DLQ.metrics().backlogCount` และตอบ `503` เมื่อ > 0
 - ไม่มี target → ack (R2 เป็น source of truth)

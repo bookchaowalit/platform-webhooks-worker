@@ -9,7 +9,11 @@ import { handleUpdate, updateKey, verifyTelegramSecret, type TelegramEnv, type T
 import { handleAlexaBody } from './alexa.js';
 
 export interface R2BucketLike {
-  put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+  put(key: string, value: Uint8Array<ArrayBuffer>, options: {
+    httpMetadata: { contentType: string };
+    onlyIf: Headers;
+  }): Promise<object | null>;
+  get(key: string): Promise<{ size: number; arrayBuffer(): Promise<ArrayBuffer> } | null>;
   head?(key: string): Promise<{ uploaded?: Date } | null>;
 }
 
@@ -45,6 +49,7 @@ export const MAX_BODY_BYTES = 256 * 1024;
 export const TOLERANCE_SECONDS = 300;
 
 const encoder = new TextEncoder();
+const stripeDecoder = new TextDecoder('utf-8', { fatal: true });
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -81,14 +86,19 @@ export function parseSignatureHeader(header: string): { timestamp: number; signa
   return { timestamp, signatures };
 }
 
-export async function computeSignature(secret: string, timestamp: number, rawBody: string): Promise<string> {
+export async function computeSignature(secret: string, timestamp: number, rawBody: string | Uint8Array): Promise<string> {
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return toHex(await crypto.subtle.sign('HMAC', key, encoder.encode(`${timestamp}.${rawBody}`)));
+  const prefix = encoder.encode(`${timestamp}.`);
+  const body = typeof rawBody === 'string' ? encoder.encode(rawBody) : rawBody;
+  const signed = new Uint8Array(prefix.byteLength + body.byteLength);
+  signed.set(prefix);
+  signed.set(body, prefix.byteLength);
+  return toHex(await crypto.subtle.sign('HMAC', key, signed));
 }
 
 export async function verifyStripeSignature(
   header: string | null,
-  rawBody: string,
+  rawBody: string | Uint8Array,
   secret: string,
   nowSeconds: number = Math.floor(Date.now() / 1000),
 ): Promise<boolean> {
@@ -133,7 +143,7 @@ export function summarize(event: StripeEvent) {
 }
 
 /** Reads at most MAX_BODY_BYTES, stopping the stream as soon as it is exceeded (chunked bodies too). */
-export async function readCappedBytes(request: Request, max = MAX_BODY_BYTES): Promise<Uint8Array | null> {
+export async function readCappedBytes(request: Request, max = MAX_BODY_BYTES): Promise<Uint8Array<ArrayBuffer> | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
   if (declared > max) return null;
   if (!request.body) return new Uint8Array(0);
@@ -156,9 +166,18 @@ export async function readCappedBytes(request: Request, max = MAX_BODY_BYTES): P
   return out;
 }
 
-async function readLimitedBody(request: Request): Promise<string | null> {
-  const bytes = await readCappedBytes(request);
-  return bytes === null ? null : new TextDecoder().decode(bytes);
+function parseStripeEvent(body: Uint8Array): StripeEvent | null {
+  try {
+    const event = JSON.parse(stripeDecoder.decode(body)) as StripeEvent;
+    if (
+      typeof event?.id !== 'string' || !/^evt_[A-Za-z0-9_]+$/.test(event.id)
+      || typeof event.type !== 'string' || !Number.isSafeInteger(event.created)
+      || event.created < 0 || !Number.isFinite(new Date(event.created * 1000).getTime())
+    ) return null;
+    return event;
+  } catch {
+    return null;
+  }
 }
 
 // ADR-0008 envelope. `id` reuses the Stripe event id, so consumers dedupe on it.
@@ -193,13 +212,21 @@ export interface MessageBatchLike<T> {
   readonly messages: readonly MessageLike<T>[];
 }
 
+function hasIncompleteForwardConfig(env: Env): boolean {
+  return Boolean(env.FORWARD_URL) !== Boolean(env.FORWARD_TOKEN);
+}
+
 // Queue consumer: forward each envelope; a non-2xx answer or a network error is retried with
 // growing delay, and after max_retries (wrangler.toml) the message moves to hooks-inbound-dlq.
 export async function handleQueue(batch: MessageBatchLike<Envelope>, env: Env): Promise<void> {
   for (const message of batch.messages) {
     if (!env.FORWARD_URL || !env.FORWARD_TOKEN) {
-      // No target configured: the raw event is durable in R2, nothing else to deliver.
-      message.ack();
+      if (hasIncompleteForwardConfig(env)) {
+        message.retry({ delaySeconds: RETRY_DELAY_SECONDS * message.attempts });
+      } else {
+        // Both settings absent selects archive-only operation.
+        message.ack();
+      }
       continue;
     }
     try {
@@ -226,8 +253,13 @@ async function forward(env: Env, summary: ReturnType<typeof summarize>): Promise
   try {
     await fetch(env.FORWARD_URL as string, {
       method: 'POST',
-      headers: { authorization: `Bearer ${env.FORWARD_TOKEN}`, 'content-type': 'application/json' },
+      headers: {
+        authorization: `Bearer ${env.FORWARD_TOKEN}`,
+        'content-type': 'application/json',
+        'idempotency-key': summary.id,
+      },
       body: JSON.stringify(summary),
+      signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
     });
   } catch {
     // Best effort: the raw event is already durable in R2.
@@ -237,34 +269,44 @@ async function forward(env: Env, summary: ReturnType<typeof summarize>): Promise
 
 async function handleStripe(request: Request, env: Env, ctx: ExecutionContextLike, nowSeconds?: number): Promise<Response> {
   if (!env.STRIPE_WEBHOOK_SECRET) return reject(503, 'not_configured');
-  const rawBody = await readLimitedBody(request);
+  const rawBody = await readCappedBytes(request);
   if (rawBody === null) return reject(413, 'payload_too_large');
   const ok = await verifyStripeSignature(request.headers.get('stripe-signature'), rawBody, env.STRIPE_WEBHOOK_SECRET, nowSeconds);
   if (!ok) return reject(400, 'invalid_signature');
 
-  let event: StripeEvent;
+  let event = parseStripeEvent(rawBody);
+  if (!event) return reject(400, 'invalid_payload');
+  const objectKey = stripeObjectKey(event.id, event.created);
   try {
-    event = JSON.parse(rawBody) as StripeEvent;
+    const created = await env.HOOKS_BUCKET.put(objectKey, rawBody, {
+      httpMetadata: { contentType: 'application/json' },
+      onlyIf: new Headers({ 'if-none-match': '*' }),
+    });
+    if (created === null) {
+      const archived = await env.HOOKS_BUCKET.get(objectKey);
+      if (!archived || archived.size > MAX_BODY_BYTES) return reject(503, 'archive_unavailable');
+      const archivedBytes = new Uint8Array(await archived.arrayBuffer());
+      const saved = archivedBytes.byteLength <= MAX_BODY_BYTES ? parseStripeEvent(archivedBytes) : null;
+      if (!saved || saved.id !== event.id || saved.created !== event.created) {
+        return reject(503, 'archive_unavailable');
+      }
+      event = saved;
+    }
   } catch {
-    return reject(400, 'invalid_payload');
+    return reject(503, 'archive_unavailable');
   }
-  if (typeof event?.id !== 'string' || !/^evt_[A-Za-z0-9_]+$/.test(event.id) || typeof event.type !== 'string' || typeof event.created !== 'number') {
-    return reject(400, 'invalid_payload');
-  }
-
-  await env.HOOKS_BUCKET.put(stripeObjectKey(event.id, event.created), rawBody, {
-    httpMetadata: { contentType: 'application/json' },
-  });
 
   if (env.HOOKS_QUEUE) {
     try {
       await env.HOOKS_QUEUE.send(envelope(event), { contentType: 'json' });
     } catch {
-      // Stripe retries a non-2xx; the R2 write above is idempotent per event id.
+      // Redelivery can enqueue again from the preserved archive after a queue failure.
       return reject(503, 'queue_unavailable');
     }
   } else if (env.FORWARD_URL && env.FORWARD_TOKEN) {
     ctx.waitUntil(forward(env, summarize(event)));
+  } else if (hasIncompleteForwardConfig(env)) {
+    return reject(503, 'forward_not_configured');
   }
   return json({ received: true });
 }
@@ -345,6 +387,9 @@ async function handleHealth(env: Env): Promise<Response> {
   try {
     const backlog = (await env.HOOKS_DLQ?.metrics?.())?.backlogCount;
     if (typeof backlog === 'number' && Number.isSafeInteger(backlog) && backlog >= 0) {
+      if (hasIncompleteForwardConfig(env)) {
+        return json({ ok: false, dlq_backlog: backlog, error: 'forward_not_configured' }, 503);
+      }
       const ok = backlog === 0;
       return json({ ok, dlq_backlog: backlog }, ok ? 200 : 503);
     }
