@@ -222,7 +222,7 @@ function routeEnv(extra: Partial<Env> = {}) {
   const b = memBucket();
   const hookPuts: string[] = [];
   const e: Env = {
-    HOOKS_BUCKET: { async put(key) { hookPuts.push(key); return null; } },
+    HOOKS_BUCKET: { async put(key) { hookPuts.push(key); return {}; }, async get() { return null; } },
     TELEGRAM_BUCKET: b.bucket,
     TELEGRAM_SALES_BOT_TOKEN: botValue,
     TELEGRAM_SALES_WEBHOOK_SECRET: hookSecret,

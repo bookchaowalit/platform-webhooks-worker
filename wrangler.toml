@@ -1,5 +1,5 @@
 name = "solo-empire-hooks"
-main = "src/worker.ts"
+main = "src/index.ts"
 compatibility_date = "2026-10-04"
 # nodejs_compat: AsyncLocalStorage for @sentry/cloudflare, and node:crypto X509Certificate for the Alexa
 # request-signature check (src/alexa.ts).
