@@ -1,0 +1,124 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://hooks.bookchaowalit.com/contracts/webhooks.schema.json",
+  "title": "What hooks.bookchaowalit.com answers and puts on the hooks-inbound queue",
+  "$defs": {
+    "stripeRequest": {
+      "type": "object",
+      "required": ["id", "type", "created"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^evt_[A-Za-z0-9_]+$" },
+        "type": { "type": "string" },
+        "created": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "lineRequest": {
+      "type": "object",
+      "required": ["events"],
+      "properties": { "events": { "type": "array" } }
+    },
+    "telegramRequest": {
+      "type": "object",
+      "required": ["update_id"],
+      "properties": { "update_id": { "type": "number" } }
+    },
+    "alexaAnswer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "response"],
+      "properties": {
+        "version": { "type": "string", "const": "1.0" },
+        "response": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outputSpeech", "shouldEndSession"],
+          "properties": {
+            "outputSpeech": { "$ref": "#/$defs/speech" },
+            "reprompt": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["outputSpeech"],
+              "properties": { "outputSpeech": { "$ref": "#/$defs/speech" } }
+            },
+            "card": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "title", "content"],
+              "properties": {
+                "type": { "type": "string", "const": "Simple" },
+                "title": { "type": "string" },
+                "content": { "type": "string" }
+              }
+            },
+            "shouldEndSession": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "speech": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "type": "string", "const": "PlainText" },
+        "text": { "type": "string", "minLength": 1 }
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "dlq_backlog"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "dlq_backlog": { "type": ["integer", "null"], "minimum": 0 },
+        "error": { "type": "string", "enum": ["forward_not_configured"] }
+      }
+    },
+    "ready": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": { "status": { "type": "string", "enum": ["ready", "not_ready"] } }
+    },
+    "received": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["received"],
+      "properties": { "received": { "type": "boolean", "const": true } }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": { "error": { "type": "string", "pattern": "^[a-z_]+$" } }
+    },
+    "queueMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "version", "occurred_at", "producer", "correlation_id", "causation_id", "data"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^evt_[A-Za-z0-9_]+$" },
+        "type": { "type": "string", "pattern": "^stripe\\." },
+        "version": { "type": "integer", "const": 1 },
+        "occurred_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" },
+        "producer": { "type": "string", "const": "hooks-worker" },
+        "correlation_id": { "type": "string" },
+        "causation_id": { "type": "null" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "type", "amount", "currency", "created", "livemode", "payment_link"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "type": "string" },
+            "amount": { "type": ["number", "null"] },
+            "currency": { "type": ["string", "null"] },
+            "created": { "type": "integer" },
+            "livemode": { "type": "boolean" },
+            "payment_link": { "type": ["string", "null"] }
+          }
+        }
+      }
+    }
+  }
+}
