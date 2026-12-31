@@ -183,6 +183,18 @@ test('GET /healthz requires the DLQ binding', async () => {
   assert.deepEqual(await res.json(), { ok: false, dlq_backlog: null });
 });
 
+test('GET /readyz is 503 without a reason when one of the buckets cannot be read', async () => {
+  const up = { async put() { return {}; }, async get() { return null; }, async head() { return null; } };
+  const down = { ...up, async head(): Promise<null> { throw new Error('bucket solo-secret-name is gone'); } };
+  const ready = async (extra: Partial<Env>) => {
+    const res = await handleRequest(new Request('https://hooks.example.com/readyz'), makeEnv(extra).env, makeCtx().ctx);
+    return [res.status, await res.json()];
+  };
+  assert.deepEqual(await ready({ HOOKS_BUCKET: up, LINE_BUCKET: up, TELEGRAM_BUCKET: up }), [200, { status: 'ready' }]);
+  assert.deepEqual(await ready({ HOOKS_BUCKET: up, LINE_BUCKET: down, TELEGRAM_BUCKET: up }), [503, { status: 'not_ready' }]);
+  assert.deepEqual(await ready({ HOOKS_BUCKET: up, LINE_BUCKET: up, TELEGRAM_BUCKET: undefined }), [503, { status: 'not_ready' }]);
+});
+
 test('unknown path returns 404 and GET /stripe returns 405', async () => {
   const { env } = makeEnv();
   assert.equal((await handleRequest(new Request('https://hooks.example.com/nope'), env, makeCtx().ctx)).status, 404);
