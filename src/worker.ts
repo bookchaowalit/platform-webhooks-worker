@@ -399,9 +399,25 @@ async function handleHealth(env: Env): Promise<Response> {
   return json({ ok: false, dlq_backlog: null }, 503);
 }
 
+/** Can the worker read every bucket it stores events in? /healthz tells about the queues. Says no more than yes or no. */
+async function handleReady(env: Env): Promise<Response> {
+  // Production binds all three (wrangler.toml), so one that is missing is as bad as one that is down.
+  const buckets = [env.HOOKS_BUCKET, env.LINE_BUCKET, env.TELEGRAM_BUCKET];
+  try {
+    await Promise.all(buckets.map(async (bucket) => {
+      if (!bucket?.head) throw new Error('no storage');
+      await bucket.head('readyz');
+    }));
+    return json({ status: 'ready' });
+  } catch {
+    return json({ status: 'not_ready' }, 503);
+  }
+}
+
 export async function handleRequest(request: Request, env: Env, ctx: ExecutionContextLike, nowSeconds?: number): Promise<Response> {
   const { pathname } = new URL(request.url);
   if (pathname === '/healthz' && request.method === 'GET') return handleHealth(env);
+  if (pathname === '/readyz' && request.method === 'GET') return handleReady(env);
   if (pathname === '/stripe') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     return handleStripe(request, env, ctx, nowSeconds);
