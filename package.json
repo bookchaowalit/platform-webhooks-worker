@@ -19,6 +19,7 @@
   },
   "devDependencies": {
     "@types/node": "26.6.1",
+    "ajv": "8.21.0",
     "miniflare": "5.20261006.0-alpha",
     "tsx": "4.23.13",
     "typescript": "7.0.2",
