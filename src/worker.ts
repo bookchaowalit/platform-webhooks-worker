@@ -330,8 +330,8 @@ async function handleLineHq(request: Request, env: Env, ctx: ExecutionContextLik
   if (!hqConfigured(env)) return reject(503, 'not_configured');
   const events = await signedLineEvents(request, env.LINE_HQ_CHANNEL_SECRET as string);
   if (events instanceof Response) return events;
-  const own = events.filter((event) => isOwnerEvent(event, env));
-  ctx.waitUntil((async () => { for (const event of own) await respondHq(event, env); })());
+  // Side by side: one after another, a slow Tasks API could use up the 30 s of waitUntil before the last command starts.
+  for (const event of events) if (isOwnerEvent(event, env)) ctx.waitUntil(respondHq(event, env));
   return json({ received: true });
 }
 

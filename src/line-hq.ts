@@ -6,7 +6,8 @@
 import { reply, type LineEvent } from './line.js';
 
 export const DECISIONS_URL = 'https://owner.bookchaowalit.com/decisions';
-const API_TIMEOUT_MS = 8_000;
+// Two tries and the reply (10 s) must end inside the 30 s Cloudflare gives waitUntil.
+const API_TIMEOUT_MS = 6_000;
 const SHOWN = 10;
 const COUNTED = 200; // the most the Tasks API gives in one page
 const MAX_TITLE = 200;
@@ -106,7 +107,8 @@ async function addTask(command: { kind: 'task' | 'idea'; text: string }, eventId
       const what = command.kind === 'idea' ? 'ไอเดีย' : 'งาน';
       return isTask(task) ? `บันทึก${what}แล้ว #${task.number}` : `บันทึก${what}แล้ว`;
     }
-    if (res.status < 500) return 'ยังไม่ได้บันทึก: ระบบงานไม่รับคำขอนี้';
+    // Only a refused first try is surely unsaved: after an unclear one, a 409 can mean the first try is still being saved.
+    if (res.status < 500 && attempt === 0) return 'ยังไม่ได้บันทึก: ระบบงานไม่รับคำขอนี้';
   }
   return 'ไม่แน่ใจว่าบันทึกแล้วหรือยัง ระบบงานไม่ตอบ เช็กรายการงานก่อนส่งซ้ำ';
 }

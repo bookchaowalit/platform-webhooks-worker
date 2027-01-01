@@ -94,6 +94,10 @@ test('a create is tried twice with one key; the answer never claims more than is
   await respondHq(say('งาน: ก'), hq, down.fetcher);
   assert.match(down.said()[0], /^ไม่แน่ใจ/);
 
+  const late = fake((_, n) => { if (n === 0) throw new Error('timeout'); return new Response('', { status: 409 }); });
+  await respondHq(say('งาน: ก'), hq, late.fetcher);
+  assert.match(late.said()[0], /^ไม่แน่ใจ/, 'the first try may still be saved');
+
   const refused = fake(() => new Response('', { status: 403 }));
   await respondHq(say('งาน: ก'), hq, refused.fetcher);
   assert.equal(refused.api().length, 1);
@@ -148,19 +152,20 @@ test('/line/hq: a message signed with the sales channel key is refused', async (
   assert.equal(pending.length, 0);
 });
 
-test('/line/hq: the owner is answered in order, strangers in the same webhook are dropped, nothing is stored', async () => {
+test('/line/hq: every command of the owner is answered, strangers in the same webhook are dropped, nothing is stored', async () => {
   const body = JSON.stringify({ events: [say('งานค้าง', 'U' + 'c'.repeat(32)), say('งาน: ก'), { ...say('งานค้าง'), replyToken: 'rt-2' }] });
   const f = fake((c) => (c.init?.method === 'POST' ? Response.json({ number: 9, title: 'x' }, { status: 201 }) : page(1)));
+  const pending: Promise<unknown>[] = [];
   const real = globalThis.fetch;
   globalThis.fetch = f.fetcher;
   try {
-    const pending: Promise<unknown>[] = [];
     const res = await handleRequest(post(body, await computeLineSignature(hqKey, body)), env(), { waitUntil: (p) => { pending.push(p); } });
     assert.equal(res.status, 200);
     await Promise.all(pending);
   } finally {
     globalThis.fetch = real;
   }
+  assert.equal(pending.length, 2, 'one slow command does not hold up the next');
   assert.equal(f.said().length, 2);
-  assert.match(f.said()[0], /#9$/);
+  assert.ok(f.said().some((t) => /#9$/.test(t)));
 });
