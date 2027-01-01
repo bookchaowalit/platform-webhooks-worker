@@ -107,8 +107,9 @@ async function addTask(command: { kind: 'task' | 'idea'; text: string }, eventId
       const what = command.kind === 'idea' ? 'ไอเดีย' : 'งาน';
       return isTask(task) ? `บันทึก${what}แล้ว #${task.number}` : `บันทึก${what}แล้ว`;
     }
-    // Only a refused first try is surely unsaved: after an unclear one, a 409 can mean the first try is still being saved.
-    if (res.status < 500 && attempt === 0) return 'ยังไม่ได้บันทึก: ระบบงานไม่รับคำขอนี้';
+    // Only a refused first try is surely unsaved. A 409 says the key is in use: an earlier try, or the same event
+    // delivered twice, may be saving the task right now.
+    if (res.status < 500 && res.status !== 409 && attempt === 0) return 'ยังไม่ได้บันทึก: ระบบงานไม่รับคำขอนี้';
   }
   return 'ไม่แน่ใจว่าบันทึกแล้วหรือยัง ระบบงานไม่ตอบ เช็กรายการงานก่อนส่งซ้ำ';
 }

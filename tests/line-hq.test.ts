@@ -98,6 +98,10 @@ test('a create is tried twice with one key; the answer never claims more than is
   await respondHq(say('งาน: ก'), hq, late.fetcher);
   assert.match(late.said()[0], /^ไม่แน่ใจ/, 'the first try may still be saved');
 
+  const twice = fake(() => new Response('', { status: 409 }));
+  await respondHq(say('งาน: ก'), hq, twice.fetcher);
+  assert.match(twice.said()[0], /^ไม่แน่ใจ/, 'the other delivery of this event may be saving it');
+
   const refused = fake(() => new Response('', { status: 403 }));
   await respondHq(say('งาน: ก'), hq, refused.fetcher);
   assert.equal(refused.api().length, 1);
