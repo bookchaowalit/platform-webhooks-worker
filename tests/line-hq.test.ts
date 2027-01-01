@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { commandOf, DECISIONS_URL, respondHq, type LineHqEnv } from '../src/line-hq.js';
+import { commandOf, DECISIONS_URL, respondHq, taskMessageOf, type HqTaskMessage, type LineHqEnv } from '../src/line-hq.js';
 import { computeLineSignature, LINE_REPLY_URL, type LineEvent } from '../src/line.js';
-import { handleRequest, type Env } from '../src/worker.js';
+import { handleQueue, handleRequest, type Env } from '../src/worker.js';
 
 // Made-up values: none of these opens anything.
 const OWNER = 'U' + 'b'.repeat(32);
@@ -84,28 +84,24 @@ test('a new task and an idea are saved with the event as the key', async () => {
   }
 });
 
-test('a create is tried twice with one key; the answer never claims more than is known', async () => {
-  const again = fake((_, n) => (n === 0 ? new Response('', { status: 503 }) : Response.json({ number: 7, title: 'x' })));
-  await respondHq(say('งาน: ก'), hq, again.fetcher);
-  assert.deepEqual(again.api().map((c) => header(c, 'idempotency-key')), ['line-hq-01HQ', 'line-hq-01HQ']);
-  assert.match(again.said()[0], /#7$/);
+test('the direct try never claims more than is known', async () => {
+  const unclear = [
+    () => new Response('', { status: 503 }), () => new Response('', { status: 409 }), () => new Response('', { status: 401 }),
+    () => { throw new Error('timeout'); },
+  ];
+  for (const api of unclear) {
+    const f = fake(api);
+    await respondHq(say('งาน: ก'), hq, f.fetcher);
+    assert.equal(f.api().length, 1);
+    assert.match(f.said()[0], /^รับไว้แล้ว/);
+  }
+  const no = fake(() => new Response('', { status: 422 }));
+  await respondHq(say('งาน: ก'), hq, no.fetcher);
+  assert.match(no.said()[0], /^ยังไม่ได้บันทึก/);
 
-  const down = fake(() => new Response('', { status: 503 }));
-  await respondHq(say('งาน: ก'), hq, down.fetcher);
-  assert.match(down.said()[0], /^ไม่แน่ใจ/);
-
-  const late = fake((_, n) => { if (n === 0) throw new Error('timeout'); return new Response('', { status: 409 }); });
-  await respondHq(say('งาน: ก'), hq, late.fetcher);
-  assert.match(late.said()[0], /^ไม่แน่ใจ/, 'the first try may still be saved');
-
-  const twice = fake(() => new Response('', { status: 409 }));
-  await respondHq(say('งาน: ก'), hq, twice.fetcher);
-  assert.match(twice.said()[0], /^ไม่แน่ใจ/, 'the other delivery of this event may be saving it');
-
-  const refused = fake(() => new Response('', { status: 403 }));
-  await respondHq(say('งาน: ก'), hq, refused.fetcher);
-  assert.equal(refused.api().length, 1);
-  assert.match(refused.said()[0], /^ยังไม่ได้บันทึก/);
+  const nameless = fake(() => { throw new Error('no call expected'); });
+  await respondHq({ ...say('งาน: ก'), webhookEventId: undefined }, hq, nameless.fetcher);
+  assert.match(nameless.said()[0], /^ยังไม่ได้บันทึก/);
 });
 
 test('a failed or odd read is said as such', async () => {
@@ -131,7 +127,7 @@ const noStore = {
   async head() { return null; },
 };
 const env = (extra: Partial<Env> = {}): Env => ({
-  HOOKS_BUCKET: noStore, LINE_BUCKET: noStore, LINE_CHANNEL_SECRET: salesKey, LINE_CHANNEL_ACCESS_TOKEN: 'fixture-sales', ...hq, ...extra,
+  HOOKS_QUEUE: { async send() {} }, HOOKS_BUCKET: noStore, LINE_BUCKET: noStore, LINE_CHANNEL_SECRET: salesKey, LINE_CHANNEL_ACCESS_TOKEN: 'fixture-sales', ...hq, ...extra,
 });
 const post = (body: string, signature: string) =>
   new Request('https://hooks.example.com/line/hq', { method: 'POST', body, headers: { 'x-line-signature': signature } });
@@ -142,6 +138,7 @@ test('/line/hq: off until every setting is there and well formed', async () => {
   for (const key of Object.keys(hq)) {
     assert.equal((await handleRequest(post(body, sig), env({ [key]: undefined }), { waitUntil() {} })).status, 503, key);
   }
+  assert.equal((await handleRequest(post(body, sig), env({ HOOKS_QUEUE: undefined }), { waitUntil() {} })).status, 503);
   const plain = env({ LINE_HQ_TASKS_API: 'http://tasks.example.com' });
   assert.equal((await handleRequest(post(body, sig), plain, { waitUntil() {} })).status, 503);
   assert.equal((await handleRequest(post(body, sig), env(), { waitUntil() {} })).status, 200);
@@ -156,7 +153,7 @@ test('/line/hq: a message signed with the sales channel key is refused', async (
   assert.equal(pending.length, 0);
 });
 
-test('/line/hq: every command of the owner is answered, strangers in the same webhook are dropped, nothing is stored', async () => {
+test('/line/hq: every command of the owner is answered, strangers in the same webhook are dropped', async () => {
   const body = JSON.stringify({ events: [say('งานค้าง', 'U' + 'c'.repeat(32)), say('งาน: ก'), { ...say('งานค้าง'), replyToken: 'rt-2' }] });
   const f = fake((c) => (c.init?.method === 'POST' ? Response.json({ number: 9, title: 'x' }, { status: 201 }) : page(1)));
   const pending: Promise<unknown>[] = [];
@@ -172,4 +169,57 @@ test('/line/hq: every command of the owner is answered, strangers in the same we
   assert.equal(pending.length, 2, 'one slow command does not hold up the next');
   assert.equal(f.said().length, 2);
   assert.ok(f.said().some((t) => /#9$/.test(t)));
+});
+
+test('/line/hq: a new task is on the queue before the 200; a list and a stranger put nothing there', async () => {
+  const body = JSON.stringify({ events: [say('งานค้าง'), say('งาน: ข', 'U' + 'c'.repeat(32)), say('งาน: ก')] });
+  const sig = await computeLineSignature(hqKey, body);
+  const real = globalThis.fetch;
+  globalThis.fetch = fake(() => page(1)).fetcher;
+  try {
+    const sent: [unknown, unknown][] = [];
+    const ok = await handleRequest(post(body, sig),
+      env({ HOOKS_QUEUE: { async send(message, options) { sent.push([message, options]); } } }), { waitUntil() {} });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(sent, [[
+      { type: 'line-hq.task', event_id: '01HQ', task: { title: 'ก', description: 'ก', tags: ['line-hq'] } },
+      { contentType: 'json', delaySeconds: 60 },
+    ]]);
+
+    let answered = 0;
+    const down = await handleRequest(post(body, sig),
+      env({ HOOKS_QUEUE: { async send() { throw new Error('queue down'); } } }), { waitUntil() { answered++; } });
+    assert.equal(down.status, 503, 'LINE may send it again');
+    assert.equal(answered, 0);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('the queue saves a parked task with the same key, tries again after an outage and never forwards it', async () => {
+  const body = taskMessageOf(say('งาน: ก'), hq) as HqTaskMessage;
+  const run = async (api: () => Response, attempts = 1, extra: Partial<Env> = {}) => {
+    const f = fake(api);
+    const did: unknown[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = f.fetcher;
+    try {
+      await handleQueue({ queue: 'hooks-inbound', messages: [{
+        id: 'm', body, attempts, ack: () => { did.push('ack'); }, retry: (o) => { did.push(o?.delaySeconds); },
+      }] }, env({ FORWARD_URL: 'https://forward.example.com', FORWARD_TOKEN: 'fixture-forward', ...extra }));
+    } finally {
+      globalThis.fetch = real;
+    }
+    return { did, api: f.api() };
+  };
+  const saved = await run(() => Response.json({ number: 7, title: 'x' }, { status: 201 }));
+  assert.deepEqual(saved.did, ['ack']);
+  assert.deepEqual(saved.api.map((c) => c.url), [`${API}/v1/tasks`]);
+  assert.equal(header(saved.api[0], 'idempotency-key'), 'line-hq-01HQ');
+  assert.deepEqual((await run(() => new Response('', { status: 503 }))).did, [120]);
+  assert.deepEqual((await run(() => new Response('', { status: 401 }), 5)).did, [3000]);
+  assert.deepEqual((await run(() => { throw new Error('timeout'); }, 2)).did, [480]);
+  assert.deepEqual((await run(() => new Response('', { status: 422 }))).did, ['ack'], 'never going to be taken');
+  const off = await run(() => page(0), 1, { LINE_HQ_TASKS_TOKEN: undefined });
+  assert.deepEqual([off.did, off.api.length], [[120], 0]);
 });

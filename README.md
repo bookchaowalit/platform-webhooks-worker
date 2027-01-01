@@ -145,7 +145,10 @@ and the route answers 503 until all five settings below are there.
 - It can read and create tasks and nothing else. Money, posts, deletes and approvals are not commands: the bot gives
   the link to the decision page.
 - A create carries `Idempotency-Key: line-hq-<webhookEventId>`, so a retry or a second delivery makes no second task.
-- This Worker stores nothing that is typed here. Task titles in the answers do pass through LINE.
+- A new task is put on the `hooks-inbound` queue before LINE gets its 200. The bot tries to save it at once; the queue
+  looks again after a minute and keeps trying for almost two hours, then the message goes to the DLQ and `/healthz` alerts.
+  In the LINE Developers console turn on webhook redelivery, for the rare case that the queue itself is down.
+- Nothing else that is typed here is kept. Task titles in the answers do pass through LINE.
 - Settings (Wrangler secrets): `LINE_HQ_CHANNEL_SECRET`, `LINE_HQ_CHANNEL_ACCESS_TOKEN` (never the sales bot's),
   `LINE_HQ_OWNER_USER_ID` ("Your user ID" in the LINE Developers console), `LINE_HQ_TASKS_API` (https origin) and
   `LINE_HQ_TASKS_TOKEN` (an identity of its own with `tasks.task:read` and `tasks.task:write` only; register it in

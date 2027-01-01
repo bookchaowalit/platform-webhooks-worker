@@ -5,7 +5,9 @@
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { lineEventKey, respond, verifyLineSignature, type LineBucket, type LineEvent } from './line.js';
-import { hqConfigured, isOwnerEvent, respondHq, type LineHqEnv } from './line-hq.js';
+import {
+  hqConfigured, isOwnerEvent, PARKED_SECONDS, respondHq, saveParkedTask, taskMessageOf, type HqTaskMessage, type LineHqEnv,
+} from './line-hq.js';
 import { handleUpdate, updateKey, verifyTelegramSecret, type TelegramEnv, type TgUpdate } from './telegram.js';
 import { handleAlexaBody } from './alexa.js';
 
@@ -19,7 +21,7 @@ export interface R2BucketLike {
 }
 
 export interface QueueLike {
-  send(body: unknown, options?: { contentType?: 'json' }): Promise<unknown>;
+  send(body: unknown, options?: { contentType?: 'json'; delaySeconds?: number }): Promise<unknown>;
   metrics?(): Promise<{ backlogCount: number }>;
 }
 
@@ -219,8 +221,16 @@ function hasIncompleteForwardConfig(env: Env): boolean {
 
 // Queue consumer: forward each envelope; a non-2xx answer or a network error is retried with
 // growing delay, and after max_retries (wrangler.toml) the message moves to hooks-inbound-dlq.
-export async function handleQueue(batch: MessageBatchLike<Envelope>, env: Env): Promise<void> {
+// A task typed in the owner's LINE OA shares the queue: it goes to the Tasks API, never to FORWARD_URL.
+export async function handleQueue(batch: MessageBatchLike<Envelope | HqTaskMessage>, env: Env): Promise<void> {
   for (const message of batch.messages) {
+    if (message.body.type === 'line-hq.task') {
+      // 2, 8, 18, 32 and 50 minutes apart: an outage of almost two hours loses nothing, a longer one ends in the DLQ alert.
+      if (await saveParkedTask(message.body as HqTaskMessage, env)) message.ack();
+      else message.retry({ delaySeconds: 120 * message.attempts ** 2 });
+      continue;
+    }
+    const event = message.body as Envelope;
     if (!env.FORWARD_URL || !env.FORWARD_TOKEN) {
       if (hasIncompleteForwardConfig(env)) {
         message.retry({ delaySeconds: RETRY_DELAY_SECONDS * message.attempts });
@@ -236,9 +246,9 @@ export async function handleQueue(batch: MessageBatchLike<Envelope>, env: Env): 
         headers: {
           authorization: `Bearer ${env.FORWARD_TOKEN}`,
           'content-type': 'application/json',
-          'idempotency-key': message.body.id,
+          'idempotency-key': event.id,
         },
-        body: JSON.stringify(message.body),
+        body: JSON.stringify(event),
         // A hung target must not hold the whole batch until the consumer's wall-time limit.
         signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
       });
@@ -325,11 +335,18 @@ async function signedLineEvents(request: Request, secret: string): Promise<LineE
   }
 }
 
-// The owner's own LINE OA (src/line-hq.ts): its own keys, one allowed user, nothing stored.
+// The owner's own LINE OA (src/line-hq.ts): its own keys, one allowed user. New tasks are on the queue before the 200.
 async function handleLineHq(request: Request, env: Env, ctx: ExecutionContextLike): Promise<Response> {
-  if (!hqConfigured(env)) return reject(503, 'not_configured');
+  if (!hqConfigured(env) || !env.HOOKS_QUEUE) return reject(503, 'not_configured');
   const events = await signedLineEvents(request, env.LINE_HQ_CHANNEL_SECRET as string);
   if (events instanceof Response) return events;
+  const queue = env.HOOKS_QUEUE;
+  const tasks = events.map((event) => taskMessageOf(event, env)).filter((message) => message !== null);
+  try {
+    await Promise.all(tasks.map((message) => queue.send(message, { contentType: 'json', delaySeconds: PARKED_SECONDS })));
+  } catch {
+    return reject(503, 'queue_unavailable'); // not a 200: LINE sends the event again when redelivery is on
+  }
   // Side by side: one after another, a slow Tasks API could use up the 30 s of waitUntil before the last command starts.
   for (const event of events) if (isOwnerEvent(event, env)) ctx.waitUntil(respondHq(event, env));
   return json({ received: true });
@@ -460,7 +477,7 @@ export default Sentry.withSentry((env: Env) => sentryOptions(env), {
   fetch(request: Request, env: Env, ctx: ExecutionContextLike): Promise<Response> {
     return handleRequest(request, env, ctx);
   },
-  queue(batch: MessageBatchLike<Envelope>, env: Env): Promise<void> {
+  queue(batch: MessageBatchLike<Envelope | HqTaskMessage>, env: Env): Promise<void> {
     return handleQueue(batch, env);
   },
 });

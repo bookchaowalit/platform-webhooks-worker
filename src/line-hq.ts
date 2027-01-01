@@ -1,12 +1,13 @@
 // The owner's own LINE OA (hooks.bookchaowalit.com/line/hq): asks about tasks and adds new ones.
 // It is a separate channel from the sales bot (src/line.ts): its own keys, its own route, one allowed user.
 // It only reads and creates tasks. Money, posts, deletes and approvals are not commands here; the bot
-// answers with the link to the decision page instead. Nothing that is typed is stored by this Worker.
+// answers with the link to the decision page instead. A new task waits on the hooks-inbound queue until it is saved;
+// nothing else that is typed is kept by this Worker.
 
 import { reply, type LineEvent } from './line.js';
 
 export const DECISIONS_URL = 'https://owner.bookchaowalit.com/decisions';
-// Two tries and the reply (10 s) must end inside the 30 s Cloudflare gives waitUntil.
+// A try and the reply (10 s) must end inside the 30 s Cloudflare gives waitUntil.
 const API_TIMEOUT_MS = 6_000;
 const SHOWN = 10;
 const COUNTED = 200; // the most the Tasks API gives in one page
@@ -82,45 +83,80 @@ function listText(title: string, page: TaskPage): string {
   return [`${title} ${count(page)} งาน`, ...rows, ...rest].join('\n');
 }
 
-async function addTask(command: { kind: 'task' | 'idea'; text: string }, eventId: string | undefined, env: LineHqEnv,
-  fetcher: typeof fetch): Promise<string> {
-  // The same key on a retry, and when LINE delivers the event twice: the API then answers with the saved task.
-  if (!eventId || !/^[0-9A-Za-z]{1,64}$/.test(eventId)) return 'ยังไม่ได้บันทึก: LINE ไม่ได้ส่งเลขข้อความมา ลองส่งใหม่อีกครั้ง';
-  const init: RequestInit = {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'idempotency-key': `line-hq-${eventId}` },
-    body: JSON.stringify({
+/** A task the owner typed, parked on the queue before LINE gets its 200, so an outage of the Tasks API loses nothing. */
+export interface HqTaskMessage {
+  type: 'line-hq.task';
+  event_id: string;
+  task: { title: string; description: string; tags: string[] };
+}
+
+/** The first look by the queue comes after the direct try has ended, so it normally finds the task saved. */
+export const PARKED_SECONDS = 60;
+
+/** The task in an event of the owner, or null when the event adds none (or has no id to save it under). */
+export function taskMessageOf(event: LineEvent, env: LineHqEnv): HqTaskMessage | null {
+  if (!isOwnerEvent(event, env) || event.type !== 'message' || event.message?.type !== 'text') return null;
+  const command = commandOf(event.message.text ?? '');
+  if (command.kind !== 'task' && command.kind !== 'idea') return null;
+  if (!event.webhookEventId || !/^[0-9A-Za-z]{1,64}$/.test(event.webhookEventId)) return null;
+  return {
+    type: 'line-hq.task',
+    event_id: event.webhookEventId,
+    task: {
       title: cut(command.text.split('\n')[0].trim(), MAX_TITLE),
       description: command.text,
       tags: command.kind === 'idea' ? ['line-hq', 'idea'] : ['line-hq'],
-    }),
+    },
   };
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let res: Response;
-    try {
-      res = await call(env, '/v1/tasks', init, fetcher);
-    } catch {
-      continue; // it may have been saved: the same key makes the second try safe
-    }
-    if (res.ok) {
-      const task: unknown = await res.json().catch(() => null);
-      const what = command.kind === 'idea' ? 'ไอเดีย' : 'งาน';
-      return isTask(task) ? `บันทึก${what}แล้ว #${task.number}` : `บันทึก${what}แล้ว`;
-    }
-    // Only a refused first try is surely unsaved. A 409 says the key is in use: an earlier try, or the same event
-    // delivered twice, may be saving the task right now.
-    if (res.status < 500 && res.status !== 409 && attempt === 0) return 'ยังไม่ได้บันทึก: ระบบงานไม่รับคำขอนี้';
+}
+
+// The same key on every try, and when LINE delivers the event twice: the API then answers with the saved task.
+const create = (message: HqTaskMessage, env: LineHqEnv, fetcher: typeof fetch) => call(env, '/v1/tasks', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', 'idempotency-key': `line-hq-${message.event_id}` },
+  body: JSON.stringify(message.task),
+}, fetcher);
+
+// The API read the request and will never take it: trying again cannot help. A 401 or 403 is not here: a new token mends it.
+const refused = (res: Response) => [400, 413, 422].includes(res.status);
+
+/** Queue side: true when the task is saved or can never be, false to try again later. */
+export async function saveParkedTask(message: HqTaskMessage, env: LineHqEnv, fetcher: typeof fetch = fetch): Promise<boolean> {
+  if (!hqConfigured(env)) return false;
+  try {
+    const res = await create(message, env, fetcher);
+    if (refused(res)) console.warn('line-hq: task refused', res.status);
+    return res.ok || refused(res);
+  } catch {
+    return false;
   }
-  return 'ไม่แน่ใจว่าบันทึกแล้วหรือยัง ระบบงานไม่ตอบ เช็กรายการงานก่อนส่งซ้ำ';
+}
+
+/** The direct try, for a quick answer with the task number. The queue already holds the task. */
+async function addTask(message: HqTaskMessage | null, env: LineHqEnv, fetcher: typeof fetch): Promise<string> {
+  if (!message) return 'ยังไม่ได้บันทึก: LINE ไม่ได้ส่งเลขข้อความมา ลองส่งใหม่อีกครั้ง';
+  let res: Response | null = null;
+  try {
+    res = await create(message, env, fetcher);
+  } catch {
+    // No answer: the queue tries again.
+  }
+  if (res?.ok) {
+    const task: unknown = await res.json().catch(() => null);
+    const what = message.task.tags.includes('idea') ? 'ไอเดีย' : 'งาน';
+    return isTask(task) ? `บันทึก${what}แล้ว #${task.number}` : `บันทึก${what}แล้ว`;
+  }
+  if (res && refused(res)) return 'ยังไม่ได้บันทึก: ระบบงานไม่รับคำขอนี้';
+  return 'รับไว้แล้ว แต่ระบบงานยังไม่ตอบ จะลองบันทึกให้อีกเอง ไม่ต้องส่งซ้ำ';
 }
 
 const HELP = ['พิมพ์ได้ตามนี้', 'สรุป', 'งานค้าง', 'กำลังทำ', 'รออนุมัติ', 'งาน: สิ่งที่อยากให้ทำ', 'ไอเดีย: สิ่งที่คิดได้'].join('\n');
 
-async function answer(command: HqCommand, eventId: string | undefined, env: LineHqEnv, fetcher: typeof fetch): Promise<string> {
+async function answer(command: HqCommand, event: LineEvent, env: LineHqEnv, fetcher: typeof fetch): Promise<string> {
   switch (command.kind) {
     case 'task':
     case 'idea':
-      return addTask(command, eventId, env, fetcher);
+      return addTask(taskMessageOf(event, env), env, fetcher);
     case 'blocked':
       return listText('งานที่ติดอยู่', await listTasks(env, 'blocked', fetcher));
     case 'doing':
@@ -146,7 +182,7 @@ export async function respondHq(event: LineEvent, env: LineHqEnv, fetcher: typeo
     ? commandOf(event.message.text ?? '') : { kind: 'help' };
   let text: string;
   try {
-    text = await answer(command, event.webhookEventId, env, fetcher);
+    text = await answer(command, event, env, fetcher);
   } catch {
     console.warn('line-hq: tasks api failed', command.kind);
     text = 'อ่านระบบงานไม่ได้ตอนนี้ ลองใหม่อีกครั้ง';
