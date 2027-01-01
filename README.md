@@ -154,7 +154,9 @@ and the route answers 503 until all five settings below are there.
   `LINE_HQ_TASKS_TOKEN` (an identity of its own with `tasks.task:read` and `tasks.task:write` only; register it in
   platform-empire so that the weekly rotation renews it).
 - Switch on: set the secrets, deploy, set the webhook `https://hooks.bookchaowalit.com/line/hq`, turn off the OA's
-  auto-response. Off: delete any one of the secrets.
+  auto-response. Off: delete `LINE_HQ_CHANNEL_SECRET`; tasks already taken are still saved.
+- Never roll back to a version from before this route while the bot is on: that code throws away queued tasks. Switch
+  the bot off and wait two hours first.
 
 ## Telegram sales bot (`/telegram`)
 

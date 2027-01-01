@@ -24,10 +24,12 @@ export interface LineHqEnv {
   LINE_HQ_TASKS_TOKEN?: string;
 }
 
+const tasksConfigured = (env: LineHqEnv): boolean =>
+  Boolean(env.LINE_HQ_TASKS_TOKEN) && /^https:\/\/[a-z0-9.-]+$/.test(env.LINE_HQ_TASKS_API ?? '');
+
 export function hqConfigured(env: LineHqEnv): boolean {
-  return Boolean(env.LINE_HQ_CHANNEL_SECRET && env.LINE_HQ_CHANNEL_ACCESS_TOKEN && env.LINE_HQ_TASKS_TOKEN)
-    && /^U[0-9a-f]{32}$/.test(env.LINE_HQ_OWNER_USER_ID ?? '')
-    && /^https:\/\/[a-z0-9.-]+$/.test(env.LINE_HQ_TASKS_API ?? '');
+  return Boolean(env.LINE_HQ_CHANNEL_SECRET && env.LINE_HQ_CHANNEL_ACCESS_TOKEN)
+    && /^U[0-9a-f]{32}$/.test(env.LINE_HQ_OWNER_USER_ID ?? '') && tasksConfigured(env);
 }
 
 export const isOwnerEvent = (event: LineEvent, env: LineHqEnv): boolean =>
@@ -122,7 +124,8 @@ const refused = (res: Response) => [400, 413, 422].includes(res.status);
 
 /** Queue side: true when the task is saved or can never be, false to try again later. */
 export async function saveParkedTask(message: HqTaskMessage, env: LineHqEnv, fetcher: typeof fetch = fetch): Promise<boolean> {
-  if (!hqConfigured(env)) return false;
+  // Only the Tasks API settings count here: switching the LINE side off must not drop a task already taken.
+  if (!tasksConfigured(env)) return false;
   try {
     const res = await create(message, env, fetcher);
     if (refused(res)) console.warn('line-hq: task refused', res.status);

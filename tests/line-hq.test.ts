@@ -222,4 +222,6 @@ test('the queue saves a parked task with the same key, tries again after an outa
   assert.deepEqual((await run(() => new Response('', { status: 422 }))).did, ['ack'], 'never going to be taken');
   const off = await run(() => page(0), 1, { LINE_HQ_TASKS_TOKEN: undefined });
   assert.deepEqual([off.did, off.api.length], [[120], 0]);
+  const lineOff = await run(() => Response.json({ number: 7, title: 'x' }), 1, { LINE_HQ_CHANNEL_SECRET: undefined });
+  assert.deepEqual(lineOff.did, ['ack'], 'a task taken before the bot was switched off is still saved');
 });
