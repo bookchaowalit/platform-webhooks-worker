@@ -266,7 +266,7 @@ export async function loadOffers(env: LineEnv, fetcher: typeof fetch = fetch): P
   }
 }
 
-async function reply(env: LineEnv, replyToken: string, messages: unknown[], fetcher: typeof fetch): Promise<boolean> {
+export async function reply(env: Pick<LineEnv, 'LINE_CHANNEL_ACCESS_TOKEN'>, replyToken: string, messages: unknown[], fetcher: typeof fetch): Promise<boolean> {
   try {
     const res = await fetcher(LINE_REPLY_URL, {
       method: 'POST',

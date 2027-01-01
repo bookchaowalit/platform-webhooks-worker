@@ -5,6 +5,9 @@
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { lineEventKey, respond, verifyLineSignature, type LineBucket, type LineEvent } from './line.js';
+import {
+  hqConfigured, isOwnerEvent, PARKED_SECONDS, respondHq, saveParkedTask, taskMessageOf, type HqTaskMessage, type LineHqEnv,
+} from './line-hq.js';
 import { handleUpdate, updateKey, verifyTelegramSecret, type TelegramEnv, type TgUpdate } from './telegram.js';
 import { handleAlexaBody } from './alexa.js';
 
@@ -18,11 +21,11 @@ export interface R2BucketLike {
 }
 
 export interface QueueLike {
-  send(body: unknown, options?: { contentType?: 'json' }): Promise<unknown>;
+  send(body: unknown, options?: { contentType?: 'json'; delaySeconds?: number }): Promise<unknown>;
   metrics?(): Promise<{ backlogCount: number }>;
 }
 
-export interface Env {
+export interface Env extends LineHqEnv {
   HOOKS_BUCKET: R2BucketLike;
   HOOKS_QUEUE?: QueueLike;
   HOOKS_DLQ?: QueueLike;
@@ -218,8 +221,16 @@ function hasIncompleteForwardConfig(env: Env): boolean {
 
 // Queue consumer: forward each envelope; a non-2xx answer or a network error is retried with
 // growing delay, and after max_retries (wrangler.toml) the message moves to hooks-inbound-dlq.
-export async function handleQueue(batch: MessageBatchLike<Envelope>, env: Env): Promise<void> {
+// A task typed in the owner's LINE OA shares the queue: it goes to the Tasks API, never to FORWARD_URL.
+export async function handleQueue(batch: MessageBatchLike<Envelope | HqTaskMessage>, env: Env): Promise<void> {
   for (const message of batch.messages) {
+    if (message.body.type === 'line-hq.task') {
+      // 2, 8, 18, 32 and 50 minutes apart: an outage of almost two hours loses nothing, a longer one ends in the DLQ alert.
+      if (await saveParkedTask(message.body as HqTaskMessage, env)) message.ack();
+      else message.retry({ delaySeconds: 120 * message.attempts ** 2 });
+      continue;
+    }
+    const event = message.body as Envelope;
     if (!env.FORWARD_URL || !env.FORWARD_TOKEN) {
       if (hasIncompleteForwardConfig(env)) {
         message.retry({ delaySeconds: RETRY_DELAY_SECONDS * message.attempts });
@@ -235,9 +246,9 @@ export async function handleQueue(batch: MessageBatchLike<Envelope>, env: Env): 
         headers: {
           authorization: `Bearer ${env.FORWARD_TOKEN}`,
           'content-type': 'application/json',
-          'idempotency-key': message.body.id,
+          'idempotency-key': event.id,
         },
-        body: JSON.stringify(message.body),
+        body: JSON.stringify(event),
         // A hung target must not hold the whole batch until the consumer's wall-time limit.
         signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
       });
@@ -311,23 +322,41 @@ async function handleStripe(request: Request, env: Env, ctx: ExecutionContextLik
   return json({ received: true });
 }
 
-// LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
-async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
-  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_BUCKET) return reject(503, 'not_configured');
+/** The events of a signed LINE webhook, or the answer that refuses it. The signature covers the exact bytes LINE sent. */
+async function signedLineEvents(request: Request, secret: string): Promise<LineEvent[] | Response> {
   const bytes = await readCappedBytes(request);
   if (bytes === null) return reject(413, 'payload_too_large');
-  // The signature covers the exact bytes LINE sent, so check it before decoding.
-  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), bytes, env.LINE_CHANNEL_SECRET))) {
-    return reject(400, 'invalid_signature');
-  }
-  let events: LineEvent[];
+  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), bytes, secret))) return reject(400, 'invalid_signature');
   try {
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { events?: unknown };
-    if (!Array.isArray(parsed?.events)) return reject(400, 'invalid_payload');
-    events = parsed.events as LineEvent[];
+    return Array.isArray(parsed?.events) ? (parsed.events as LineEvent[]) : reject(400, 'invalid_payload');
   } catch {
     return reject(400, 'invalid_payload');
   }
+}
+
+// The owner's own LINE OA (src/line-hq.ts): its own keys, one allowed user. New tasks are on the queue before the 200.
+async function handleLineHq(request: Request, env: Env, ctx: ExecutionContextLike): Promise<Response> {
+  if (!hqConfigured(env) || !env.HOOKS_QUEUE) return reject(503, 'not_configured');
+  const events = await signedLineEvents(request, env.LINE_HQ_CHANNEL_SECRET as string);
+  if (events instanceof Response) return events;
+  const queue = env.HOOKS_QUEUE;
+  const tasks = events.map((event) => taskMessageOf(event, env)).filter((message) => message !== null);
+  try {
+    await Promise.all(tasks.map((message) => queue.send(message, { contentType: 'json', delaySeconds: PARKED_SECONDS })));
+  } catch {
+    return reject(503, 'queue_unavailable'); // not a 200: LINE sends the event again when redelivery is on
+  }
+  // Side by side: one after another, a slow Tasks API could use up the 30 s of waitUntil before the last command starts.
+  for (const event of events) if (isOwnerEvent(event, env)) ctx.waitUntil(respondHq(event, env));
+  return json({ received: true });
+}
+
+// LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
+async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
+  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_BUCKET) return reject(503, 'not_configured');
+  const events = await signedLineEvents(request, env.LINE_CHANNEL_SECRET);
+  if (events instanceof Response) return events;
   // Only one-to-one chats with the OA are kept or answered; group and room traffic is dropped unstored.
   // The console's "Verify" button sends no events: answer 200 and store nothing.
   const direct = events.filter((e) => e?.source?.type === 'user');
@@ -430,6 +459,10 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     return handleLine(request, env, ctx);
   }
+  if (pathname === '/line/hq') {
+    if (request.method !== 'POST') return reject(405, 'method_not_allowed');
+    return handleLineHq(request, env, ctx);
+  }
   if (pathname === '/alexa') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     const bytes = await readCappedBytes(request);
@@ -444,7 +477,7 @@ export default Sentry.withSentry((env: Env) => sentryOptions(env), {
   fetch(request: Request, env: Env, ctx: ExecutionContextLike): Promise<Response> {
     return handleRequest(request, env, ctx);
   },
-  queue(batch: MessageBatchLike<Envelope>, env: Env): Promise<void> {
+  queue(batch: MessageBatchLike<Envelope | HqTaskMessage>, env: Env): Promise<void> {
     return handleQueue(batch, env);
   },
 });

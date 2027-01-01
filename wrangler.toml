@@ -54,4 +54,6 @@ dead_letter_queue = "hooks-inbound-dlq"
 #   FORWARD_URL            optional, receiver for ADR-0008 envelopes (data = minimal event summary)
 #   FORWARD_TOKEN          optional, bearer credential for FORWARD_URL
 #   SENTRY_DSN             optional, error reporting (unset = off; errors only, see src/sentry.ts)
+#   LINE_HQ_CHANNEL_SECRET, LINE_HQ_CHANNEL_ACCESS_TOKEN, LINE_HQ_OWNER_USER_ID, LINE_HQ_TASKS_API,
+#   LINE_HQ_TASKS_TOKEN    required for /line/hq, the owner's own LINE OA; one missing = 503
 #   ALEXA_SKILL_ID         required for /alexa, the skill's id (amzn1.ask.skill....); unset = 503
