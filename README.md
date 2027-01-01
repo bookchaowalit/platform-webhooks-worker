@@ -134,6 +134,25 @@ Known gaps (Codex review 2026-11-29):
 - no rich-menu image in code (set the menu in LINE OA Manager with the action "postback: offers" or the
   text "ดูราคา").
 
+## The owner's own LINE OA (`/line/hq`)
+
+`src/line-hq.ts` answers a second, private LINE OA. It is in the code but **not switched on**: no such OA exists yet,
+and the route answers 503 until all five settings below are there.
+
+- It listens to one LINE user (`LINE_HQ_OWNER_USER_ID`); everybody else and every group gets no answer.
+- Commands are whole messages: สรุป, งานค้าง, กำลังทำ, รออนุมัติ. `งาน: ...` adds a task and `ไอเดีย: ...` adds one tagged
+  `idea`. Other text gets the list of commands.
+- It can read and create tasks and nothing else. Money, posts, deletes and approvals are not commands: the bot gives
+  the link to the decision page.
+- A create carries `Idempotency-Key: line-hq-<webhookEventId>`, so a retry or a second delivery makes no second task.
+- This Worker stores nothing that is typed here. Task titles in the answers do pass through LINE.
+- Settings (Wrangler secrets): `LINE_HQ_CHANNEL_SECRET`, `LINE_HQ_CHANNEL_ACCESS_TOKEN` (never the sales bot's),
+  `LINE_HQ_OWNER_USER_ID` ("Your user ID" in the LINE Developers console), `LINE_HQ_TASKS_API` (https origin) and
+  `LINE_HQ_TASKS_TOKEN` (an identity of its own with `tasks.task:read` and `tasks.task:write` only; register it in
+  platform-empire so that the weekly rotation renews it).
+- Switch on: set the secrets, deploy, set the webhook `https://hooks.bookchaowalit.com/line/hq`, turn off the OA's
+  auto-response. Off: delete any one of the secrets.
+
 ## Telegram sales bot (`/telegram`)
 
 `src/telegram.ts` runs a customer-facing Telegram bot (a new bot made with @BotFather, not the owner's

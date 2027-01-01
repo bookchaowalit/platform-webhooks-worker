@@ -5,6 +5,7 @@
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { lineEventKey, respond, verifyLineSignature, type LineBucket, type LineEvent } from './line.js';
+import { hqConfigured, isOwnerEvent, respondHq, type LineHqEnv } from './line-hq.js';
 import { handleUpdate, updateKey, verifyTelegramSecret, type TelegramEnv, type TgUpdate } from './telegram.js';
 import { handleAlexaBody } from './alexa.js';
 
@@ -22,7 +23,7 @@ export interface QueueLike {
   metrics?(): Promise<{ backlogCount: number }>;
 }
 
-export interface Env {
+export interface Env extends LineHqEnv {
   HOOKS_BUCKET: R2BucketLike;
   HOOKS_QUEUE?: QueueLike;
   HOOKS_DLQ?: QueueLike;
@@ -311,23 +312,34 @@ async function handleStripe(request: Request, env: Env, ctx: ExecutionContextLik
   return json({ received: true });
 }
 
-// LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
-async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
-  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_BUCKET) return reject(503, 'not_configured');
+/** The events of a signed LINE webhook, or the answer that refuses it. The signature covers the exact bytes LINE sent. */
+async function signedLineEvents(request: Request, secret: string): Promise<LineEvent[] | Response> {
   const bytes = await readCappedBytes(request);
   if (bytes === null) return reject(413, 'payload_too_large');
-  // The signature covers the exact bytes LINE sent, so check it before decoding.
-  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), bytes, env.LINE_CHANNEL_SECRET))) {
-    return reject(400, 'invalid_signature');
-  }
-  let events: LineEvent[];
+  if (!(await verifyLineSignature(request.headers.get('x-line-signature'), bytes, secret))) return reject(400, 'invalid_signature');
   try {
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { events?: unknown };
-    if (!Array.isArray(parsed?.events)) return reject(400, 'invalid_payload');
-    events = parsed.events as LineEvent[];
+    return Array.isArray(parsed?.events) ? (parsed.events as LineEvent[]) : reject(400, 'invalid_payload');
   } catch {
     return reject(400, 'invalid_payload');
   }
+}
+
+// The owner's own LINE OA (src/line-hq.ts): its own keys, one allowed user, nothing stored.
+async function handleLineHq(request: Request, env: Env, ctx: ExecutionContextLike): Promise<Response> {
+  if (!hqConfigured(env)) return reject(503, 'not_configured');
+  const events = await signedLineEvents(request, env.LINE_HQ_CHANNEL_SECRET as string);
+  if (events instanceof Response) return events;
+  const own = events.filter((event) => isOwnerEvent(event, env));
+  ctx.waitUntil((async () => { for (const event of own) await respondHq(event, env); })());
+  return json({ received: true });
+}
+
+// LINE OA sales bot (src/line.ts). LINE expects a fast 200; replies go out in waitUntil.
+async function handleLine(request: Request, env: Env, ctx: ExecutionContextLike, nowMs: number = Date.now()): Promise<Response> {
+  if (!env.LINE_CHANNEL_SECRET || !env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_BUCKET) return reject(503, 'not_configured');
+  const events = await signedLineEvents(request, env.LINE_CHANNEL_SECRET);
+  if (events instanceof Response) return events;
   // Only one-to-one chats with the OA are kept or answered; group and room traffic is dropped unstored.
   // The console's "Verify" button sends no events: answer 200 and store nothing.
   const direct = events.filter((e) => e?.source?.type === 'user');
@@ -429,6 +441,10 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
   if (pathname === '/line') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
     return handleLine(request, env, ctx);
+  }
+  if (pathname === '/line/hq') {
+    if (request.method !== 'POST') return reject(405, 'method_not_allowed');
+    return handleLineHq(request, env, ctx);
   }
   if (pathname === '/alexa') {
     if (request.method !== 'POST') return reject(405, 'method_not_allowed');
